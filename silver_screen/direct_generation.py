@@ -299,6 +299,10 @@ def finish_short_video(
     brand, cta = brand.strip(), cta.strip()
     fps = WAN_14B_FPS if source_fps == WAN_14B_FPS else 24
     destination.parent.mkdir(parents=True, exist_ok=True)
+    if not brand and not cta and source_fps == fps and available == seconds:
+        from .native_cut import native_cut
+        if native_cut([source], destination):
+            return destination
     with TemporaryDirectory(prefix="short-export-", dir=destination.parent) as directory:
         work = Path(directory)
         filters = [f"fps={fps},tpad=stop_mode=clone:stop_duration=0.25"]

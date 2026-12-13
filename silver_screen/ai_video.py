@@ -1229,6 +1229,10 @@ def generate_ai_video(
             queue["referenceMode"] = "cast"
     if written:
         queue["writtenProduction"] = True
+    if is_episode:
+        # TV Series requests hard cuts for its fixed runtime. Apply them
+        # before finishing too, including when resuming an older queue.
+        queue["initialTransitionMode"] = "off"
     _reconcile_verified_files(queue, root)
     update_video_metrics(queue)
     save_video_queue(root, queue)

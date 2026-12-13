@@ -41,8 +41,14 @@ def _assemble_cut(
     transitions: list[dict[str, Any]],
     cfg: Any,
     ai_video: Any,
+    *,
+    preserve_native: bool = False,
 ) -> dict[str, Any]:
     if cfg.mode == "off":
+        if preserve_native and len(clips) > 1:
+            from .native_cut import native_cut
+            if native_cut(clips, destination):
+                return {"path": str(destination), "mode": "hard_cuts", "streamCopy": True}
         ai_video.assemble_clips(clips, destination)
         return {"path": str(destination), "mode": "hard_cuts"}
     try:
@@ -61,6 +67,7 @@ def _assemble_verified(
     mode: str = "auto",
 ) -> dict[str, Any]:
     is_ad = queue.get("referenceMode") == "product"
+    native = queue.get("initialTransitionMode") == "off"
     cfg = settings("off", analyze_frames=False) if is_ad else settings(mode)
     shots = verified_shots(queue)
     if not shots:
@@ -92,7 +99,7 @@ def _assemble_verified(
             for a, b in zip(chapter_shots, chapter_shots[1:])
         ]
         target = chapter_dir / f"chapter_{chapter:03d}_cinematic.mp4"
-        report = _assemble_cut(clips, target, transitions, cfg, ai_video)
+        report = _assemble_cut(clips, target, transitions, cfg, ai_video, preserve_native=native)
         fallbacks += report["mode"] == "safe_concat_fallback"
         chapter_paths.append(target)
         chapter_reports.append({"chapter": chapter, "clips": len(clips), **report})
@@ -110,7 +117,7 @@ def _assemble_verified(
     final = root / (
         "final_cinematic_film.mp4" if complete else "partial_cinematic_film.mp4"
     )
-    final_report = _assemble_cut(chapter_paths, final, chapter_transitions, cfg, ai_video)
+    final_report = _assemble_cut(chapter_paths, final, chapter_transitions, cfg, ai_video, preserve_native=native)
     fallbacks += final_report["mode"] == "safe_concat_fallback"
 
     transition_paths = paths(root)
@@ -398,6 +405,7 @@ def install_cinematic_continuity() -> None:
                 root,
                 complete=complete,
                 ai_video=ai_video,
+                mode=queue.get("initialTransitionMode", "auto"),
             )
         except Exception:
             return original_assemble(queue, root, complete=complete)
