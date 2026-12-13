@@ -138,6 +138,36 @@ PROJECT_STARTERS: dict[str, dict[str, Any]] = {
             "comic timing, and fierce loyalty."
         ),
     },
+    "chispa": {
+        "label": "Lucía “Chispa” Reyes",
+        "title": "Chispa on the Break",
+        "premise": (
+            "The music cuts out mid-battle. Chispa taps a new beat with her sneakers "
+            "and turns the crowd into her backing track."
+        ),
+        "genre": "drama",
+        "tone": "cinematic",
+        "format": "trailer",
+        "mode": "fictional_character",
+        "lead_name": "Lucía “Chispa” Reyes",
+        "lead_role": "Mexican B-girl and virtual dance creator",
+        "lead_appearance": (
+            "A 28-year-old Mexican woman of short stature with a compact athletic build and short limbs. "
+            "Freckles, mismatched eyes, a gold canine and two tall looped braids tied with red laces"
+        ),
+        "wardrobe": "Cream track jacket with navy stripes, navy track pants with gold stripes and red sneakers",
+        "identity_invariants": (
+            "Keep her adult features, limb proportions, freckles, differing eye colors, gold canine, "
+            "both braid loops and the single white streak on the same side as in the reference"
+        ),
+        "performance_style": (
+            "A mischievous grin, syncopated toprock and precise footwork. Hold each freeze on the beat "
+            "with realistic weight transfer and clear floor contact"
+        ),
+        "support_name": "DJ",
+        "support_role": "Off-camera music cue",
+        "support_description": "Keep the camera on Chispa as the beat changes.",
+    },
 }
 
 

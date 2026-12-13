@@ -29,3 +29,9 @@ venv/
 runs/
 *.log
 .DS_Store
+
+# Local character media and decryption material must stay off GitHub.
+silver_screen/influencer_assets/
+silver_screen/character_data/*
+!silver_screen/character_data/*.enc
+*.key

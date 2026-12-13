@@ -15,6 +15,7 @@ SILVER_SCREEN_SESSION_KEY=$(python -c 'import secrets; print(secrets.token_hex(3
 export SILVER_SCREEN_SESSION_KEY
 python -m uvicorn railway_studio:app --host 127.0.0.1 --port 8501 --no-access-log &
 studio_pid=$!
+unset SILVER_SCREEN_CHARACTER_KEY
 caddy run --config /etc/caddy/Caddyfile --adapter caddyfile &
 proxy_pid=$!
 trap 'kill "$studio_pid" "$proxy_pid" 2>/dev/null || true' EXIT

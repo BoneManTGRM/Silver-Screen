@@ -9,7 +9,7 @@ from typing import Any
 
 import streamlit as st
 
-from .cast_library import cast_library_root, saved_cast_photos
+from .cast_library import cast_library_root, chispa_references, saved_cast_photos
 from .comfyui import COMFYUI_MODEL, video_backend, video_backend_ready
 
 from .pipeline import BriefValidationError, PipelineError, resume_video_run, run_pipeline
@@ -243,11 +243,17 @@ def render_star_vehicle_page(
 
     with st.sidebar:
         st.header("Project")
+        project_key = f"project-starter-{page_title}"
+        if default_starter == "star_as_myself" and (pose := st.session_state.pop("open_chispa_pose", None)):
+            st.session_state[project_key] = "chispa"
+            if pose in chispa_references():
+                st.session_state["chispa-reference"] = pose
+        st.session_state.setdefault(project_key, selected_default)
         starter_key = st.selectbox(
             "Project starter",
             starter_keys,
-            index=starter_keys.index(selected_default),
             format_func=lambda key: labels[key],
+            key=project_key,
             help="Moonie Moo is available only as an optional example starter.",
         )
         starter = starter_payload(starter_key)
@@ -365,6 +371,14 @@ def render_star_vehicle_page(
             )
             or []
         )
+        if starter_key == "chispa" and mode == "fictional_character":
+            references = chispa_references()
+            if references:
+                pose = st.selectbox("Chispa reference", list(references), key="chispa-reference")
+                st.image(references[pose].read_bytes(), width=160)
+                images = [references[pose], *images]
+            else:
+                st.warning("Upload a reference to guide Chispa’s appearance. The bundled images are missing.")
         library_root = cast_library_root()
         library_photos = saved_cast_photos(library_root) if library_root else {}
         if library_photos:

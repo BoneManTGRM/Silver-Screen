@@ -20,6 +20,22 @@ MAX_UPLOAD = 20 * 1024 * 1024
 TAKE_NAME = re.compile(r"[\w -]{1,48}")
 
 
+def chispa_references() -> dict[str, Path]:
+    """Read-only studio assets, separate from the operator's replaceable photo slots."""
+    from .chispa import ASSETS as folder
+
+    if folder is None:
+        return {}
+    files = {
+        "Toprock · full body": "toprock.png",
+        "Portrait · face": "avatar.png",
+        "Footwork": "footwork.png",
+        "Freeze": "freeze.png",
+        "Call-out": "callout.png",
+    }
+    return {title: folder / filename for title, filename in files.items() if (folder / filename).is_file()}
+
+
 def cast_library_root() -> Path | None:
     configured = os.getenv("SILVER_SCREEN_CAST_LIBRARY_DIR", "").strip()
     return Path(configured) if configured else None

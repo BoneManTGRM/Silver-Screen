@@ -4,8 +4,20 @@ import os
 
 import streamlit as st
 
+from pathlib import Path
+
+from silver_screen import chispa
+from silver_screen.private_cast import unlock
 from silver_screen.render_preview import render_preview_routes
 
+
+# Keep the owner-only temporary directory alive for this server's lifetime.
+_private_cast = unlock()
+if _private_cast is not None:
+    chispa.ASSETS = Path(_private_cast.name)
+    if len(chispa.available_moves()) != len(chispa.MOVES):
+        raise RuntimeError("Incomplete private cast.")
+    print("Private cast authenticated. Four dance frames, portrait and beat ready.", flush=True)
 
 os.environ["SILVER_SCREEN_HTTP_RENDER_PREVIEW"] = "1"
 app = st.App("streamlit_app.py", routes=render_preview_routes)

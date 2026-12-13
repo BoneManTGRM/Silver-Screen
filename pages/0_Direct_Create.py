@@ -24,6 +24,7 @@ from silver_screen.ai_video import (
     image_to_data_url,
 )
 from silver_screen.cast_library import cast_library_root, saved_cast_photos, saved_clone_samples, saved_voice_takes
+from silver_screen.chispa import EXPRESSIONS, FINISH, ROUNDS, available_moves, motion_prompt
 from silver_screen.comfyui import (
     IMAGE_SIZES, ComfyUIClient, VIDEO_SIZES, WAN_14B_EXTENDED_MAX_SECONDS, WAN_14B_LANDSCAPE_HD,
     WAN_14B_STEPS, WAN_14B_VIDEO_SIZES,
@@ -324,6 +325,16 @@ with st.expander("Create offline on iPhone"):
 
 job = st.session_state.get("direct_create_job")
 render_id = st.query_params.get("render", "")
+# Consume the link and the Cast Library message before creating any widgets.
+# Subsequent reruns must respect manual edits, deselection and output changes.
+requested_move = st.session_state.pop("open_chispa_dance", None)
+if st.query_params.get("character") == "chispa":
+    st.query_params.pop("character", None)
+    if requested_move is None:
+        requested_move = "Toprock"
+if not isinstance(requested_move, str) or requested_move not in available_moves():
+    requested_move = None
+
 modal_ready = modal_configured()
 if modal_ready and "recent_modal_renders" not in st.session_state:
     load_recent_renders()
@@ -343,7 +354,7 @@ elif job and not render_id and MODAL_RENDER_ID.fullmatch(job["prediction"].get("
 
 if modal_ready and "recent_modal_renders" in st.session_state and not st.session_state.get("initial_render_checked"):
     st.session_state["initial_render_checked"] = True
-    if job is None:
+    if job is None and not requested_move:
         latest = max(
             (entry for entry in st.session_state["recent_modal_renders"].values() if entry.submitted_at is not None),
             key=lambda entry: (entry.submitted_at, entry.render_id), default=None,
@@ -360,8 +371,19 @@ if job and HTTP_RENDER_PREVIEW:
     if job["backend"] == "ComfyUI" and MODAL_RENDER_ID.fullmatch(current_render_id):
         st.markdown(f"[Open current render](/renders/{current_render_id})")
 
-if job and job["model"] == CLIP_MODEL and (job.get("requested_seconds") or job["backend"] == SEEDANCE_LABEL):
-    st.session_state.setdefault("direct_create_output", "Video clip")
+active = bool(job and job["prediction"].get("status") not in TERMINAL_STATUSES and "data" not in job)
+if requested_move and not active and not render_id:
+    st.session_state.update({
+        "direct_create_output": "Video clip",
+        "direct-action-shot-list": False,
+        "direct-chispa": True,
+        "direct-chispa-move": requested_move,
+    })
+else:
+    if requested_move:
+        st.info("Your current render is still open. Use Chispa after checking this render.")
+    if job and job["model"] == CLIP_MODEL and (job.get("requested_seconds") or job["backend"] == SEEDANCE_LABEL):
+        st.session_state.setdefault("direct_create_output", "Video clip")
 kind = st.radio("Output", ("Image", "Video clip"), horizontal=True, key="direct_create_output")
 is_image = kind == "Image"
 workflow_kind = "image" if is_image else "video"
@@ -388,7 +410,7 @@ intimacy_permission = False
 custom_shots = st.session_state.setdefault("custom_film_shots", {})
 if not is_image:
     with st.expander("Last Train Out · 60-second action short"):
-        if st.checkbox("Use this shot list"):
+        if st.checkbox("Use this shot list", key="direct-action-shot-list"):
             shot_number = st.selectbox(
                 "Shot", range(1, len(SHOTS) + 1),
                 format_func=lambda number: f"{number}. {SHOTS[number - 1].title}",
@@ -448,6 +470,35 @@ reference = None
 reference_error = None
 preserve_framing = True
 check_reference = False
+chispa_move = None
+chispa_frame = None
+if not is_image and not shot and st.checkbox("Use Lucía “Chispa” Reyes", key="direct-chispa"):
+    moves = available_moves()
+    if moves:
+        chispa_move = st.selectbox("Breaking move", list(moves), key="direct-chispa-move")
+        chispa_frame = moves[chispa_move]
+        routine = st.selectbox("Movement", list(ROUNDS[chispa_move]), key=f"phrase-{chispa_move}")
+        expression = st.selectbox(
+            "Finishing expression", list(EXPRESSIONS), index=list(EXPRESSIONS).index(FINISH[chispa_move]),
+            key=f"expression-{chispa_move}",
+            help="The opening photo stays the same. The motion prompt describes how her face changes.",
+        )
+        st.caption(ROUNDS[chispa_move][routine] + " " + EXPRESSIONS[expression])
+        st.caption("Choose the move and expression before editing the prompt. Generate uses provider credits.")
+        cue = chispa_frame.with_name("break.wav")
+        if cue.is_file():
+            with st.expander("Red Laces · original breakbeat"):
+                st.caption("Eight counts at 96 BPM. Hit the pose on seven. The beat is a separate audio file.")
+                st.audio(cue.read_bytes(), format="audio/wav", loop=True)
+                st.download_button("Save beat", cue.read_bytes(), "Chispa-Red-Laces.wav", "audio/wav")
+        if not (reference_ready and video_controls):
+            st.image(str(chispa_frame), caption=f"Chispa · {chispa_move}", width=250)
+        if not (reference_ready or use_seedance):
+            reference_error = "Choose ComfyUI with a starting-image workflow or Seedance 2.5 to use Chispa’s photo."
+            st.info(reference_error)
+    else:
+        reference_error = "Chispa’s starting frames are missing. Restore the studio assets or deselect the character."
+        st.error(reference_error)
 if is_image and use_comfyui and comfyui_ready("image_edit"):
     source_image = st.file_uploader("Image to edit (optional)", type=["png", "jpg", "jpeg", "webp"], key="direct-edit-image")
     if source_image is not None:
@@ -463,7 +514,9 @@ image_controls = is_image and use_comfyui and image_size_ready(image_kind)
 if use_modal and is_image:
     st.caption("FLUX.2 Klein" if prepared_edit or image_controls else "FLUX.1 Schnell")
 if reference_ready and not is_image:
-    if shot:
+    if chispa_frame:
+        reference = chispa_frame
+    elif shot:
         choices = ["No photo", *(label for label, photo in cast_photos.items() if photo)]
         reference_label = st.selectbox(
             "Starting frame", choices,
@@ -520,7 +573,7 @@ if video_controls:
                 st.image(prepared_reference, caption=f"Starting frame · {frame_size[0]} × {frame_size[1]}", width=320)
                 if wan_14b:
                     end_image = st.file_uploader(
-                        "Ending image (optional)", type=["png", "jpg", "jpeg", "webp"], key="wan-ending-image",
+                        "Ending image (optional)", type=["png", "jpg", "jpeg", "webp"], key="wan-ending-image" if not chispa_move else f"wan-ending-chispa-{chispa_move}",
                         help="Guide the final pose with a second photo of the same subject and scene.",
                     )
                     if end_image is not None:
@@ -544,18 +597,27 @@ if use_seedance:
     if not seedance_ready:
         st.info("Add ARK_API_KEY in Railway to enable Seedance 2.5.")
     options = st.columns(3)
-    seedance_duration = options[0].number_input("Clip length in seconds", 4, 30, shot.seconds if shot else 6)
-    seedance_ratio = options[1].selectbox("Aspect ratio", ("16:9", "9:16"))
+    seedance_duration = options[0].number_input(
+        "Clip length in seconds", 4, 30, shot.seconds if shot else (5 if chispa_move else 6),
+    )
+    seedance_ratio = options[1].selectbox("Aspect ratio", ("16:9", "9:16"), index=1 if chispa_move else 0)
     seedance_resolution = options[2].selectbox("Seedance resolution", list(SEEDANCE_SIZES))
     estimate = seedance_duration * seedance_cost_per_second(seedance_resolution)
     st.caption(f"Estimated ${estimate:.2f} USD per render. BytePlus bills for actual usage.")
-    seedance_image = st.file_uploader("Starting image (optional)", type=["png", "jpg", "jpeg", "webp"],
-                                    help="Upload a composition without real human faces. A portrait asset uses the image as a guide.")
+    seedance_image = chispa_frame or st.file_uploader(
+        "Starting image (optional)", type=["png", "jpg", "jpeg", "webp"],
+        help="Upload a composition without real human faces. A portrait asset uses the image as a guide.",
+    )
 
-with st.form("direct_create"):
+default_prompt = shot.prompt if shot else ""
+prompt_key = f"action-shot-prompt-{shot_number}" if shot else f"direct_prompt_{kind}"
+if chispa_move:
+    default_prompt = motion_prompt(chispa_move, routine, expression)
+    prompt_key = f"direct-chispa-prompt-{chispa_move}-{routine}-{expression}"
+
+with st.form("direct_create", enter_to_submit=not chispa_move):
     prompt = st.text_area(
-        "Prompt", value=shot.prompt if shot else "", height=180,
-        key=f"action-shot-prompt-{shot_number}" if shot else f"direct_prompt_{kind}",
+        "Prompt", value=default_prompt, height=180, key=prompt_key,
         placeholder="Describe what to change and what to keep." if prepared_edit else None if is_image else (
             "A runner takes three steady steps. The camera tracks alongside in a full-body shot. "
             "Keep the runner’s head, hands, and shoes visible."
@@ -578,20 +640,21 @@ with st.form("direct_create"):
     portrait_asset = ""
     if use_seedance:
         duration, ratio = int(seedance_duration), seedance_ratio
-        portrait_asset = st.text_input(
-            "ModelArk lead image asset ID (optional)", max_chars=100,
-            help="Use a verified image asset for a real-person lead.",
-        )
-        st.markdown(f"[ModelArk portrait setup]({SEEDANCE_PORTRAIT_GUIDE})")
+        if not chispa_move:
+            portrait_asset = st.text_input(
+                "ModelArk lead image asset ID (optional)", max_chars=100,
+                help="Use a verified image asset for a real-person lead.",
+            )
+            st.markdown(f"[ModelArk portrait setup]({SEEDANCE_PORTRAIT_GUIDE})")
         seed_text = st.text_input("Seed (optional)", placeholder="Random each time")
     if not is_image and not use_seedance:
         if video_controls:
             maximum = WAN_14B_EXTENDED_MAX_SECONDS if wan_14b else 12
-            default_duration = 3 if wan_14b else (5 if use_modal else 8)
+            default_duration = 5 if chispa_move else (3 if wan_14b else (5 if use_modal else 8))
             duration = st.number_input(
                 "Clip length in seconds", min_value=2, max_value=maximum,
                 value=min(shot.seconds if shot else default_duration, maximum),
-                key=f"wan-clip-length-{shot_number}-{maximum}",
+                key=f"wan-chispa-length-{maximum}" if chispa_move else f"wan-clip-length-{shot_number}-{maximum}",
                 help=("Clips over five seconds use consecutive GPU renders. A total length in the prompt overrides this value."
                       if wan_14b else "A total clip length stated in the prompt sets the render duration."),
             )
@@ -611,18 +674,20 @@ with st.form("direct_create"):
                     help=("28 balances detail and render time. Choose 40 for more sampling."
                           if wan_14b else "More steps increase render time. Compare shots using the same seed."),
                 )
-                seed_text = st.text_input("Seed (optional)", placeholder="Random each time")
+                seed_text = st.text_input(
+                    "Seed (optional)", value="341707" if chispa_move else "", placeholder="Random each time",
+                    help="Keeping a fixed seed prevents automatic Wan retakes." if chispa_move and use_modal else None,
+                )
                 negative = st.text_area("Things to avoid (optional)")
                 default_size = WAN_14B_LANDSCAPE_HD if wan_14b else WAN_LANDSCAPE_HD
                 render_options = {"video_size": frame_size or default_size, "steps": steps, "negative_prompt": negative}
     if use_seedance:
         audio = st.checkbox("Generate audio", value=True)
-    active = bool(job and job["prediction"].get("status") not in TERMINAL_STATUSES and "data" not in job)
     generate = st.form_submit_button("Generate", type="primary", disabled=(
         active or reference_error is not None or (use_seedance and not seedance_ready)
     ))
 
-if generate and not active:
+if generate and not active and not requested_move and reference_error is None:
     model = IMAGE_MODEL if is_image else CLIP_MODEL
     started = monotonic()
     requested_size = None

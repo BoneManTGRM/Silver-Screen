@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset SILVER_SCREEN_CHARACTER_KEY
 : "${MODAL_TOKEN_ID:?Set the Modal token ID in Railway Variables}"
 : "${MODAL_TOKEN_SECRET:?Set the Modal token secret in Railway Variables}"
 studio_password=${SILVER_SCREEN_PASSWORD:-}

@@ -9,6 +9,7 @@ from silver_screen.cast_library import (
     PHOTO_SLOTS,
     VOICE_ROLES,
     cast_library_root,
+    chispa_references,
     save_cast_photo,
     save_clone_sample,
     save_voice_take,
@@ -16,14 +17,37 @@ from silver_screen.cast_library import (
     saved_clone_samples,
     saved_voice_takes,
 )
+from silver_screen.star_profile import starter_payload
 from silver_screen.voice_clone import LANGUAGES, render_cloned_line, voice_clone_ready
 
 st.set_page_config(page_title="Cast Library | Silver Screen")
 st.title("Cast Library")
 
+st.subheader("Studio characters")
+chispa = starter_payload("chispa")
+with st.expander(chispa["label"] + " · Fictional B-girl", expanded=bool(chispa_references())):
+    st.write(chispa["lead_appearance"] + ".")
+    references = chispa_references()
+    if references:
+        pose = st.selectbox("Chispa reference", list(references))
+        reference = references[pose]
+        st.image(reference.read_bytes(), width=240)
+        if reference.name != "avatar.png":
+            if st.button("Make a dance video", type="primary"):
+                st.session_state["open_chispa_dance"] = pose.split(" · ")[0]
+                st.switch_page("pages/0_Direct_Create.py")
+        if st.button("Cast Chispa in Star Vehicle Studio"):
+            st.session_state["open_chispa_pose"] = pose
+            st.switch_page("pages/0_Star_Vehicle_Studio.py")
+        st.download_button("Download reference", reference.read_bytes(), f"Chispa-{reference.name}", "image/png")
+        st.caption("Opening the project leaves your personal photos untouched. Rendering is a separate step.")
+    else:
+        st.warning("Chispa’s reference images are missing from this installation.")
+
+st.subheader("Personal cast")
 root = cast_library_root()
 if root is None:
-    st.info("The Cast Library is available on the private Silver Screen deployment.")
+    st.info("Personal cast storage is available on the private Silver Screen deployment.")
     st.stop()
 
 st.caption("Save your cast once and use it in future films.")
