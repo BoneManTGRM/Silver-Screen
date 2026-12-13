@@ -20,4 +20,15 @@ if _private_cast is not None:
     print("Private cast authenticated. Four dance frames, portrait and beat ready.", flush=True)
 
 os.environ["SILVER_SCREEN_HTTP_RENDER_PREVIEW"] = "1"
+# This entry point always uses st.navigation. Streamlit otherwise discovers
+# legacy filenames before the first session and shows a spurious "page not
+# found" dialog on a cold direct link to /dance.
+try:
+    from streamlit.runtime.pages_manager import PagesManager
+except ImportError:
+    pass
+else:
+    if hasattr(PagesManager, "uses_pages_directory"):
+        PagesManager.uses_pages_directory = False
+
 app = st.App("streamlit_app.py", routes=render_preview_routes)

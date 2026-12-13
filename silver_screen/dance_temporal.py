@@ -21,7 +21,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from .dance_anatomy import PoseTracker
+from .dance_anatomy import PoseTracker, SEGMENTS, TRACKED_JOINTS
 from .face_review import COMPARATOR_FILE, DETECTOR_FILE, FaceReviewer
 from .hand_review import MODEL_DIR
 
@@ -176,6 +176,7 @@ class _Continuity:
         self.exposure = 0
         self.slide = defaultdict(float)
         self.face = None
+        self.repeats = 0
 
     def observe(self, rgb, points, face, issues):
         h, w = rgb.shape[:2]
@@ -186,6 +187,10 @@ class _Continuity:
         if self.gray is None:
             self.gray, self.joints, self.face = gray, joints, face
             return False
+        # A real freeze permits small facial and fabric movement. Look for
+        # repeated textured frames, allowing slight codec reconstruction noise.
+        delta = cv2.mean(cv2.absdiff(self.gray, gray))[0]
+        self.repeats = self.repeats + 1 if delta < .04 and gray.std() > 5 else 0
         camera, exposure, change, motion = _flow(self.gray, gray, self.joints)
         if abs(exposure) > 28:
             issues.add("lighting_jump")
@@ -249,6 +254,15 @@ def inspect_video(path, *, cuts=(), expected_seconds=None, reference_rgb=None, m
     failures = defaultdict(set)
     activity = set()
     checked = defaultdict(int)
+    coverage = {
+        "joint_frames": dict.fromkeys(TRACKED_JOINTS, 0),
+        "segment_frames": dict.fromkeys(SEGMENTS, 0),
+        "both_hands_frames": 0,
+        "one_hand_frames": 0,
+        "all_segments_frames": 0,
+        "all_reference_segments_frames": 0,
+        "balance_frames": 0,
+    }
     reviewer = _face_reviewer(reference_rgb)
     baseline = {}
     with ExitStack() as stack:
@@ -257,6 +271,7 @@ def inspect_video(path, *, cuts=(), expected_seconds=None, reference_rgb=None, m
                 stack.close()
                 tracker = stack.enter_context(PoseTracker(v.fps, reference_rgb))
                 continuity = _Continuity(v.fps)
+                last_seen = dict.fromkeys(TRACKED_JOINTS, i - 1)
                 if i == 0 and reference_rgb is not None:
                     baseline = _appearance(reference_rgb, tracker.reference_points)
             result = tracker.inspect(rgb)
@@ -266,6 +281,30 @@ def inspect_video(path, *, cuts=(), expected_seconds=None, reference_rgb=None, m
             issues = set(result["issues"])
             if not points:
                 issues.add("pose_missing")
+            metrics = result.get("metrics", {})
+            for key in metrics.get("visible_joints", ()):
+                coverage["joint_frames"][key] += 1
+                last_seen[key] = i
+            compared = metrics.get("compared_segments", ())
+            for key in compared:
+                coverage["segment_frames"][key] += 1
+            if len(compared) == len(SEGMENTS):
+                coverage["all_segments_frames"] += 1
+                if metrics.get("reference_calibrated"):
+                    coverage["all_reference_segments_frames"] += 1
+            coverage["balance_frames"] += int("projected_inertia" in metrics)
+            coverage["both_hands_frames"] += int(metrics.get("hands_tracked") == 2)
+            coverage["one_hand_frames"] += int(metrics.get("hands_tracked") == 1)
+            # Brief self-occlusion is expected during a spin. A half-second
+            # blind interval in a limb chain needs explicit review.
+            if metrics and reference_rgb is not None:
+                for joint, seen in last_seen.items():
+                    if joint.endswith(("_heel", "_foot_index")):
+                        continue
+                    if i - seen == math.ceil(v.fps * .5):
+                        failures["joint_unresolved_" + joint].update(range(seen + 1, i + 1))
+                    elif i - seen > math.ceil(v.fps * .5):
+                        failures["joint_unresolved_" + joint].add(i)
             features = _appearance(rgb, points)
             for key, threshold in (("clothing", 44), ("face", 35)):
                 if key in features:
@@ -280,6 +319,8 @@ def inspect_video(path, *, cuts=(), expected_seconds=None, reference_rgb=None, m
                         issues.add("identity_drift")
             if continuity.observe(rgb, points, features.get("landmarks"), issues):
                 activity.add(i)
+            if continuity.repeats >= max(3, math.ceil(.25*v.fps)):
+                failures["repeated_frames"].update(range(i-continuity.repeats+1, i+1))
             for code in issues:
                 failures[code].add(i)
     intervals = set(range(v.frames)).difference(boundaries)
@@ -298,7 +339,7 @@ def inspect_video(path, *, cuts=(), expected_seconds=None, reference_rgb=None, m
         return dict(start=a / v.fps, end=b / v.fps, first_frame=a, end_frame=b)
 
     return dict(passed=not failures, frames=v.frames, width=v.width, height=v.height, fps=v.fps,
-                active_fraction=fraction, appearance_frames=dict(checked),
+                active_fraction=fraction, appearance_frames=dict(checked), anatomy_coverage=coverage,
                 issues=[dict(code=code, **span(a, b)) for code in sorted(failures) for a, b in _runs(failures[code])],
                 repairs=[span(a, b) for a, b in spans])
 

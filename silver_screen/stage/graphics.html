@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Dance cues</title>
+<style>
+body{margin:0;color:#fff6e1;font:700 54px sans-serif}
+#stage{width:1080px;height:1920px;overflow:hidden}
+article{margin:60px;display:inline-block;background:#111a29ee;padding:28px;border-radius:20px;border-left:10px solid #ffbe76}
+small{display:block;color:#ffbe76;font:24px sans-serif;letter-spacing:3px;margin-bottom:8px}
+footer{height:5px;background:#ffbe76;margin-top:14px}
+</style>
+<div id="stage" data-composition-id="stage" data-width="1080" data-height="1920" data-start="0" data-duration="DURATION">
+<article><small></small><strong></strong><footer></footer></article></div>
+<script src="./gsap.min.js"></script>
+<script>
+const plan=/*TIMELINE*/;
+function draw(frame) {
+  const {beat,light}=plan.frames[frame];
+  document.querySelector("small").textContent="ROUND 01　/　BEAT "+beat;
+  document.querySelector("strong").textContent=plan.shots.find(s=>frame/plan.fps<s.end).move;
+  document.querySelector("footer").style.width=(10+90*light)+"%";
+}
+draw(0);
+/*ADAPTER*/
+registerHyperFrames("stage",plan,gsap,draw);
+</script>
+</html>

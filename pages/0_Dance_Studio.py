@@ -5,13 +5,18 @@ from hashlib import sha256
 
 import streamlit as st
 
-from silver_screen import chispa, dance_studio as studio
+from silver_screen import chispa, dance_studio as studio, dance_tools as tools
+from silver_screen.dance_stage import CAMERAS, ENVIRONMENTS
 from silver_screen.dance_motion import MOVES
 from silver_screen.dance_performance import COMBINATIONS, EXPRESSIONS
 
 
 def show_report(report):
     st.caption(f'{report["frames"]} frames inspected · {report["active_fraction"]:.0%} estimated activity')
+    coverage = report.get("anatomy_coverage")
+    if coverage:
+        st.caption(f'Both hands tracked in {coverage["both_hands_frames"]} frames · '
+                   f'All reference segments compared in {coverage["all_reference_segments_frames"]} frames')
     if report["passed"]:
         st.success("Automated checks passed. Confirm identity, technique and timing by eye.")
     else:
@@ -52,29 +57,58 @@ def identity():
     return default, anchor
 
 
-def settings(default, anchor):
+LOCATIONS = {
+    "Cinema": "Polished wood floor, amber spotlight on the back wall, vintage projector and a dim audience",
+    "Rooftop": "Rooftop dance deck at blue hour, distant city lights, level sprung floor and perimeter railing",
+    "Warehouse": "Converted warehouse, smooth oak battle floor, skylights and a dim cypher crowd",
+}
+WARDROBE = [
+    "Signature tracksuit · jacket zipped",
+    "Signature tracksuit · jacket open over white tee",
+    "Signature tracksuit · sleeves pushed to the elbows",
+    "Match the selected photo exactly",
+]
+
+
+def settings(default, anchor, mode):
+    wardrobe = st.selectbox("Clothing", WARDROBE if default else [
+        "Match the selected photo exactly", "Track jacket and joggers", "T-shirt and loose dance trousers"])
+    st.caption("Use a matching still for reliable wardrobe continuity. Clothing changes are model directions.")
     style = st.selectbox("Dance style", ["Breaking · battle", "Breaking · funk", "Breaking · power",
                                          "Breaking · footwork"])
     preset = st.selectbox("Choreography", ["Chispa · first round", "Custom sequence", *COMBINATIONS])
     moves = COMBINATIONS.get(preset)
     if preset == "Custom sequence":
         moves = st.multiselect("Individual moves in order", list(MOVES), default=["Toprock", "Six-step"])
-    duration = st.slider("Duration in seconds", 8, 30, 15)
+    if mode == "Freestyle":
+        duration = st.select_slider("Duration in seconds", [5, 10, 15], value=15)
+    else:
+        duration = st.slider("Duration in seconds", 8, 30, 15)
+    if mode == "Freestyle" and duration == 5 and moves is None:
+        moves = ["Toprock", "Six-step"]
+        st.caption("Five-second round · opening challenge into six-step.")
     with st.expander("Performance and camera", expanded=True):
         difficulty = st.select_slider("Difficulty", ["Foundation", "Advanced", "Pro"], value="Pro")
         energy = st.slider("Energy", 10, 100, 90) / 100
         expression = st.selectbox("Facial expression", list(EXPRESSIONS))
-        camera = st.selectbox("Camera movement", ["Locked wide", "Slow dolly in", "Smooth lateral track"])
-        location = st.text_input("Location", "Polished wood floor, amber spotlight on the back wall, vintage projector and a dim audience", max_chars=180)
-        quality = st.selectbox("Rendering quality", list(studio.QUALITY), index=2,
-                               format_func=lambda q: f"{q} · %d × %d at 24 fps" % studio.QUALITY[q])
+        camera = st.selectbox("Camera movement", CAMERAS)
+        environment = st.selectbox("Environment", ENVIRONMENTS)
+        location = st.text_input("Location", LOCATIONS[environment], max_chars=180, key="set-"+environment)
+        quality = st.selectbox("Rendering quality", list(studio.QUALITY), index=0 if mode in ("Freestyle", "Compare") else 2,
+                               format_func=lambda q: f"{q} · %d × %d" % studio.QUALITY[q])
+        st.caption({"Freestyle": "Wan-Dancer · 30 fps target",
+                    "Compare": "Native rates · 24, 30 and 16 fps"}.get(mode, "Wan-Animate-2 · 24 fps target"))
     music = st.radio("Music", ["Original funk breakbeat", "Upload soundtrack"])
     custom = music.startswith("Upload")
     song = st.file_uploader("Soundtrack", type=["mp3", "wav", "m4a", "flac"]) if custom else None
     auto = custom and st.checkbox("Detect BPM", True)
     bpm = None if auto else st.number_input("BPM", 60, 200, 120)
-    args = (duration, bpm, moves, expression, energy, style, difficulty, camera, location, quality, default)
+    args = (duration, bpm, moves, expression, energy, style, difficulty, camera, location, quality, default, wardrobe, environment,
+            30 if mode == "Freestyle" else studio.FPS)
     signature = sha256(repr(args).encode() + (anchor or b"") + (song.getvalue() if song else b"")).hexdigest()
+    if moves is not None and (not moves or duration < .45*len(moves)):
+        st.info("Choose moves and allow at least 0.45 seconds per move.")
+        st.stop()
     if st.button("Score the routine", type="primary", disabled=custom and not song):
         audio = song.getvalue() if song else studio.music.original_breakbeat(duration, bpm)
         sheet = studio.plan(audio, *args)
@@ -87,6 +121,7 @@ def settings(default, anchor):
     st.audio(audio, format=song.type if song else "audio/wav")
     if not custom:
         st.download_button("Save original stereo beat", audio, "break.wav", "audio/wav")
+    tools.preview_stage(sheet, audio)
     for s in sheet["shots"]:
         with st.expander(f'{s["start"]:g}–{s["end"]:g} s   ·   {s["move"]}'):
             st.write(s["direction"])
@@ -104,8 +139,7 @@ def takes(state, sheet, anchor, video, approved_driver, auto):
     if index not in jobs:
         ready = studio.modal_configured() or os.getenv("SILVER_SCREEN_COMFYUI_URL")
         if ready:
-            st.caption("Experimental Wan-Animate-2. One GPU job per click. A cold worker downloads "
-                       "about 18 GB of weights during billable GPU time. No automatic retries.")
+            tools.cost_notice("Wan-Animate-2")
             pay = st.checkbox("I approve rendering charges and sending both references to my configured worker.",
                               key="pay"+key+str(state["attempt"]))
             if st.button("Render this take", disabled=not (pay and approved_driver)):
@@ -200,12 +234,28 @@ def inspect_existing(anchor):
 
 
 def main():
-    st.title("Dance Studio")
-    st.caption("BREAKING   /   9:16   /   WAN-ANIMATE-2")
+    st.html("""
+    <header style="background:#111a29;color:#fff6e1;padding:21px 24px;border-radius:14px;
+                   border-left:6px solid #f3b458;margin-bottom:4px">
+      <div style="letter-spacing:2px;font-size:11px;font-weight:700;color:#f3b458">SILVER SCREEN   /   BREAKING</div>
+      <h1 style="color:inherit;font-size:2rem;letter-spacing:-1px;padding:6px 0">Dance Studio</h1>
+      <div style="font-size:14px">Portrait 9:16 &nbsp; · &nbsp; Native motion &nbsp; · &nbsp; Frame review</div>
+    </header>""")
+    mode = st.radio("Workflow", ["Create routine", "Freestyle", "Compare", "Inspect and repair", "Captions"],
+                    horizontal=True)
+    st.caption({"Create routine": "Transfer an authorized performance with Wan-Animate-2.",
+                "Freestyle": "Generate from music and a still with Wan-Dancer.",
+                "Compare": "Measure three native renders against the same five seconds.",
+                "Inspect and repair": "Replace faulty frames with a matching take.",
+                "Captions": "Transcribe locally and finish your vertical video."}[mode])
     default, anchor = identity()
-    if st.radio("Workflow", ["Create routine", "Inspect and repair"], horizontal=True) == "Inspect and repair":
+    if mode == "Captions":
+        return tools.captions(anchor, review, show_report)
+    if mode == "Inspect and repair":
         return inspect_existing(anchor)
-    signature, sheet, audio, anchor = settings(default, anchor)
+    signature, sheet, audio, anchor = settings(default, anchor, mode)
+    if mode == "Freestyle":
+        return tools.freestyle(signature, sheet, audio, anchor, review, show_report)
     st.subheader("Reference dance video")
     st.write("Use one full-body performer matching the score, including the final expression. "
              "Use constant-frame-rate MP4 or MOV at 24 fps or higher, trimmed to the routine duration.")
@@ -226,12 +276,19 @@ def main():
         return
     report = state["driver"][0]
     show_report(report)
+    if any(state["driver"][1]) and st.toggle("Rehearse tracked movement on stage"):
+        from silver_screen.dance_stage import rehearsal_html
+        st.caption("Estimated depth and scale. Cyan is left, orange is right. "
+                   "Gaps mean the joint could not be tracked. The camera export excludes this track.")
+        st.components.v1.html(rehearsal_html(sheet, state["driver"], audio=audio), height=630, scrolling=True)
     if not report["passed"]:
         return
     seen = review(video, uid, "driver")
     approved = st.checkbox("I have rights to the inputs and verified the moves and musical timing.",
                            key="rights"+uid)
-    if anchor:
+    if anchor and mode == "Compare":
+        tools.compare(sheet, state, anchor, video, seen and approved, review)
+    elif anchor:
         takes(state, sheet, anchor, video, seen and approved, auto)
     else:
         st.info("A full-body identity reference is required for take inspection and rendering.")

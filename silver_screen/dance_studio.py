@@ -20,12 +20,12 @@ QUALITY = {"Preview": (432, 768), "Studio": (576, 1024), "Master": (720, 1280)}
 
 
 def plan(audio, duration, bpm, moves, expression, energy, style, difficulty, camera, location,
-         quality, chispa=True):
+         quality, chispa=True, wardrobe="Signature tracksuit", environment="Cinema", fps=FPS):
     score = music.analyze_music(audio, duration, bpm)
     shots = motion.choreography(duration, moves, score["beats"])
     for shot in shots:
         for key in ("start", "end"):
-            shot[key] = round(shot[key] * FPS) / FPS
+            shot[key] = round(shot[key] * fps) / fps
         shot["beats"] = [round(t - shot["start"], 3) for t in score["beats"]
                          if shot["start"] <= t < shot["end"]]
     cues = dict(duration=duration, expression=expression, energy=energy, shots=shots)
@@ -40,6 +40,11 @@ def plan(audio, duration, bpm, moves, expression, energy, style, difficulty, cam
         else:
             takes.append(dict(start=shot["start"], end=shot["end"], moves=[shot["move"]]))
     identity = performance.chispa_prompt() if chispa else "Match the authorized adult performer and wardrobe."
+    direction = (
+        f"{identity} {style}, {difficulty}, {energy:.0%} effort. {wardrobe}. {location}. {camera}. "
+        "Full body in portrait with margin for both shoes and hands. Soft side key, consistent "
+        "contact shadows, natural shutter blur, visible pores and fabric weave. "
+    )
     for take in takes:
         a, b = take["start"], take["end"]
         take["motion"] = " ".join(
@@ -47,27 +52,26 @@ def plan(audio, duration, bpm, moves, expression, energy, style, difficulty, cam
             for s in shots if a <= s["start"] < b)
         accents = [round(t-a, 2) for t in score["accents"] if a <= t < b]
         take["prompt"] = (
-            f"{identity} {style}, {difficulty}, {energy:.0%} effort. {location}. {camera}. "
-            "Full body in portrait with margin for both shoes and hands. Soft side key, consistent "
-            "contact shadows, natural shutter blur, visible pores and fabric weave. "
-            f"Accent beats at {accents} seconds. {take['motion']} "
+            direction + f"Accent beats at {accents} seconds. {take['motion']} "
             + performance.performance_prompt(a, b, **cues))
-    return dict(duration=duration, fps=FPS, size=QUALITY[quality], music=score, shots=shots,
-                takes=takes, performance=performance.performance_track(fps=FPS, **cues))
+    return dict(duration=duration, fps=fps, size=QUALITY[quality], music=score, shots=shots,
+                direction=direction, energy=energy, expression=expression, wardrobe=wardrobe,
+                camera=camera, environment=environment,
+                takes=takes, performance=performance.performance_track(fps=fps, **cues))
 
 
-def match_motion(source, output, start, source_fps, aspect):
+def match_motion(source, output, start, source_fps, aspect, *, output_fps=FPS, output_aspect=9/16):
     """Compare projected bone directions independent of scale and limb lengths."""
     errors = []
     for index, pose in enumerate(output):
-        ref_index = round((start + index / FPS) * source_fps)
+        ref_index = round((start + index / output_fps) * source_fps)
         ref = source[min(ref_index, len(source)-1)]
         angles = []
         for side in ("left_", "right_"):
             for a, b in (("hip", "knee"), ("knee", "ankle"), ("shoulder", "elbow"),
                          ("elbow", "wrist"), ("hip", "shoulder")):
                 vectors = []
-                for points, ratio in ((pose, 9/16), (ref, aspect)):
+                for points, ratio in ((pose, output_aspect), (ref, aspect)):
                     p, q = points.get(side+a), points.get(side+b)
                     if p and q and min(p[3], q[3]) >= .5:
                         delta = np.array([(p[0]-q[0])*ratio, p[1]-q[1]])
@@ -144,12 +148,14 @@ def submit(sheet, index, anchor, video, driver, *, approved, reviewed):
     return motion.DanceClient().create_prediction(take["prompt"], **kwargs)["id"]
 
 
-def fetch(job):
+def fetch(job, *, stats=None):
     client = ModalComfyUIClient() if modal_configured() else motion.DanceClient()
     prediction = client.get_prediction(job)
     if prediction["status"] == "failed":
         raise ValueError("Render failed.")
     if prediction["status"] == "succeeded":
+        if stats is not None:
+            stats.update(prediction.get("render_stats") or {})
         return client.read_output(prediction)
 
 

@@ -6,9 +6,11 @@ No pixel data leaves the process or is written to the model cache.
 """
 from __future__ import annotations
 
+from collections import deque
 from contextlib import ExitStack
 from math import acos, degrees, dist, isfinite
 from pathlib import Path
+from statistics import median
 
 import numpy as np
 
@@ -18,6 +20,7 @@ from .hand_review import MODEL_DIR, HAND_MODEL, POSE_MODEL, measure_body_changes
 Points = dict[str, tuple[float, float, float, float]]
 _SIDES = ("left_", "right_")
 _CORE = ("shoulder", "elbow", "wrist", "hip", "knee", "ankle")
+TRACKED_JOINTS = tuple(s + k for s in _SIDES for k in (*_CORE, "heel", "foot_index"))
 _CONTACT = ("heel", "foot_index", "index", "wrist", "elbow", "knee", "hip", "shoulder", "ear")
 # Approximate segment mass concentrated at adjacent landmarks, per side.
 _MASS = dict(shoulder=.145, elbow=.025, wrist=.01, hip=.185, knee=.075, ankle=.025, ear=.035)
@@ -28,7 +31,7 @@ def _visible(points: Points) -> dict[str, np.ndarray]:
             if point[3] >= .55 and all(map(isfinite, point))}
 
 
-def _lengths(world):
+def _segments():
     segments = {"shoulders": ("left_shoulder", "right_shoulder"), "hips": ("left_hip", "right_hip")}
     for side in ("left", "right"):
         for label, a, b in (
@@ -36,7 +39,14 @@ def _lengths(world):
             ("forearm", "elbow", "wrist"), ("thigh", "hip", "knee"), ("shin", "knee", "ankle"),
         ):
             segments[f"{side} {label}"] = (f"{side}_{a}", f"{side}_{b}")
-    return {name: dist(world[a], world[b]) for name, (a, b) in segments.items()
+    return segments
+
+
+SEGMENTS = _segments()
+
+
+def _lengths(world):
+    return {name: dist(world[a], world[b]) for name, (a, b) in SEGMENTS.items()
             if a in world and b in world}
 
 
@@ -103,27 +113,49 @@ class Anatomy:
             raise ValueError("Invalid frame rate")
         self.fps = fps
         self.baseline = _lengths(_visible(reference or {}))
-        self.calibrated = len(self.baseline) >= 8
+        # A single detection can contain both torso chains and just two arms.
+        # Require actual leg measurements before claiming character calibration.
+        self.calibrated = all(self.baseline.get(name, 0) > .01 for name in SEGMENTS)
+        self.floor_samples = deque(maxlen=max(3, round(fps)))
         self.previous = {}
         self.center = self.floor = None
         self.air = self.imbalance = 0
 
     def check(self, points: Points, world: Points, hands=(), *, aspect=1.0):
-        xyz = _visible(world)
         image = _visible(points)
-        metrics = {"reference_calibrated": self.calibrated, "hands_tracked": len(hands)}
+        visible = {k for k, (x, y, _) in image.items() if 0 <= x < 1 and 0 <= y < 1}
+        xyz = {k: v for k, v in _visible(world).items() if k in visible}
+        metrics = {"reference_calibrated": self.calibrated, "hands_tracked": len(hands),
+                   "visible_joints": sorted(xyz.keys() & set(TRACKED_JOINTS)),
+                   "compared_segments": []}
         issues = _finger_checks(hands)
         lengths = _lengths(xyz)
         # Require both torso chains and enough limbs to avoid treating
         # occlusion, a partial crop or tracker dropout as clean anatomy.
         if len(lengths) < 8 or not {"left torso", "right torso"} <= lengths.keys():
             issues.append("pose_incomplete")
+        elif any(length <= .01 for length in lengths.values()):
+            issues.append("collapsed_segment")
         elif not self.baseline:
             self.baseline = lengths
         else:
             changed = measure_body_changes(self.baseline, lengths)
-            for label in changed or ():
-                issues.append("length_" + label.replace(" ", "_"))
+            if changed is not None:
+                metrics["compared_segments"] = sorted(
+                    k for k, length in lengths.items() if self.baseline.get(k, 0) > .01 and length > .01
+                )
+                for label in changed:
+                    issues.append("length_" + label.replace(" ", "_"))
+                # A driver can start side-on with one forearm hidden. Calibrate
+                # newly visible segments once at the original torso scale.
+                if not self.calibrated:
+                    scale = median(self.baseline[k] / lengths[k] for k in metrics["compared_segments"]
+                                   if k in ("shoulders", "hips", "left torso", "right torso"))
+                    for k, length in lengths.items():
+                        if length > .01:
+                            self.baseline.setdefault(k, length * scale)
+            else:
+                issues.append("proportions_unresolved")
         for side in _SIDES:
             issues.extend(_joint_checks(xyz, side, metrics))
             for a, b in (("shoulder", "elbow"), ("elbow", "wrist"),
@@ -137,7 +169,7 @@ class Anatomy:
         if any(not 0 <= image[name][i] <= 1 for name in image for i in (0, 1)
                if name.endswith(_CORE)):
             issues.append("body_cropped")
-        self._balance(image, aspect, metrics, issues)
+        self._balance({k: image[k] for k in visible}, aspect, metrics, issues)
         return sorted(set(issues)), metrics
 
     def _balance(self, image, aspect, metrics, issues):
@@ -158,8 +190,15 @@ class Anatomy:
         self.center = com
         candidates = {s + k: xy[s + k] for s in _SIDES for k in _CONTACT if s + k in xy}
         lowest = max(y for _, y in candidates.values())
-        self.floor = max(lowest, self.floor or 0)
-        support = {k: x for k, (x, y) in candidates.items() if self.floor - y < .045}
+        # A forward kick can project below the floor for several frames.
+        # Raise the floor estimate only with a majority of observations over
+        # a second. Keep the original plane through a jump.
+        self.floor_samples.append(float(lowest))
+        if self.floor is None:
+            self.floor = lowest
+        elif len(self.floor_samples) == self.floor_samples.maxlen:
+            self.floor = max(median(self.floor_samples), self.floor)
+        support = {k: x for k, (x, y) in candidates.items() if max(self.floor, lowest) - y < .045}
         metrics["contacts"] = list(support)
         self.air = 0 if support else self.air + 1
         if self.air > .65 * self.fps:
@@ -213,6 +252,9 @@ class PoseTracker:
                 self.reference_points, reference, count = self._detect(self._image(self.reference_rgb))
                 if count != 1:
                     self.reference_points, reference = {}, {}
+                else:
+                    reference = {k: point for k, point in reference.items()
+                                 if all(0 <= v < 1 for v in self.reference_points[k][:2])}
             self.anatomy = Anatomy(self.fps, reference)
             self.available = True
         except (ImportError, OSError, RuntimeError, ValueError, TypeError, AttributeError):
@@ -242,6 +284,9 @@ class PoseTracker:
             image = self._image(rgb)
             points, world, count = self._detect(image)
             if not points:
+                # Never interpret a gap as one frame of angular acceleration.
+                self.anatomy.previous = {}
+                self.anatomy.center = None
                 return failed("pose_missing")
             hands = [[(p.x, p.y, p.z) for p in hand]
                      for hand in self.hands.detect(image).hand_world_landmarks]

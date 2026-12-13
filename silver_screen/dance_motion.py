@@ -212,7 +212,10 @@ class DanceClient(ComfyUIClient):
         """Check the native node and weights before uploading either input."""
         if "WanAnimate2ToVideo" not in self._json("/object_info/WanAnimate2ToVideo"):
             raise VideoGenerationError("This renderer lacks WanAnimate2ToVideo.")
-        for loader, (key, name) in _MODELS.items():
+        self._check_loaders(_MODELS.items())
+
+    def _check_loaders(self, loaders):
+        for loader, (key, name) in loaders:
             schema = self._json(f"/object_info/{loader}")
             try:
                 options = schema[loader]["input"]["required"][key]
@@ -222,13 +225,14 @@ class DanceClient(ComfyUIClient):
             except (IndexError, KeyError, TypeError, ValueError) as exc:
                 raise VideoGenerationError(f"Renderer missing {name}.") from exc
 
-    def _upload_video(self, data):
+    def _upload_driver(self, data, *, audio=False):
         boundary = secrets.token_hex(24)
-        filename = f"{uuid4().hex}.mp4"
+        extension, mime = ("wav", "audio/wav") if audio else ("mp4", "video/mp4")
+        filename = f"{uuid4().hex}.{extension}"
         prefix = (
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="image"; filename="{filename}"\r\n'
-            "Content-Type: video/mp4\r\n\r\n"
+            f"Content-Type: {mime}\r\n\r\n"
         ).encode()
         body = prefix + data + f"\r\n--{boundary}--\r\n".encode()
         response = self._request("/upload/image", body, content_type=f"multipart/form-data; boundary={boundary}")
@@ -252,7 +256,7 @@ class DanceClient(ComfyUIClient):
         if not isinstance(reference, bytes) or reference[4:8] != b"ftyp" or len(reference) > 64 * 1024**2:
             raise VideoGenerationError("Provide a trimmed MP4 motion reference up to 64 MiB.")
         self.preflight()
-        video_name = self._upload_video(reference)
+        video_name = self._upload_driver(reference)
         workflow = _graph(prompt, motion_prompt, seed, video_size, frames, fps, self._upload_image(image), video_name)
         prediction_id = self._json("/prompt", {"prompt": workflow}).get("prompt_id")
         if not isinstance(prediction_id, str) or not prediction_id:

@@ -141,3 +141,40 @@ def test_iphone_display_rotation(tmp_path, still):
                     *after, str(path)], check=True)
     report = qc.inspect_video(path)
     assert (report["width"], report["height"]) == (256, 144)
+
+
+def test_actual_anatomy_coverage_and_sustained_blind_interval(tmp_path, still, monkeypatch):
+    def inspect(self, frame):
+        self.i += 1
+        metrics = dict(visible_joints=list(qc.TRACKED_JOINTS),
+                       compared_segments=list(qc.SEGMENTS), reference_calibrated=True,
+                       hands_tracked=2, projected_inertia=.1)
+        if self.i > 5:
+            metrics["visible_joints"].remove("right_wrist")
+            metrics["compared_segments"].remove("right forearm")
+            metrics["hands_tracked"] = 1
+        return dict(points=pose(), issues=[], metrics=metrics)
+
+    monkeypatch.setattr(Tracker, "inspect", inspect)
+    monkeypatch.setattr(qc, "_face_reviewer", lambda _: None)
+    path = video(tmp_path / "wrist.mp4", [still] * 12)
+    report = qc.inspect_video(path, reference_rgb=still)
+    coverage = report["anatomy_coverage"]
+    assert coverage["joint_frames"]["right_wrist"] == coverage["segment_frames"]["right forearm"] == 5
+    assert coverage["balance_frames"] == coverage["joint_frames"]["left_hip"] == 12
+    assert coverage["both_hands_frames"] == coverage["all_reference_segments_frames"] == 5
+    assert coverage["one_hand_frames"] == 7
+    assert not report["passed"] and report["issues"][0]["code"] == "joint_unresolved_right_wrist"
+    assert report["issues"][0]["first_frame"] == 5
+    assert qc.inspect_video(path, reference_rgb=still, cuts=(.75,))["passed"]
+
+
+def test_repeated_picture_is_localized_and_reset_on_cut(tmp_path, still):
+    texture = np.random.default_rng(42).integers(0, 225, (256, 144, 3), dtype=np.uint8)
+    frames = [np.roll(texture, i, axis=1) for i in range(6)] + [np.roll(texture, 5, axis=1)]*6
+    clip = video(tmp_path/"stalled.mp4", frames, fps=24)
+    result = qc.inspect_video(clip)
+    spans = [issue for issue in result["issues"] if issue["code"] == "repeated_frames"]
+    assert [(s["first_frame"], s["end_frame"]) for s in spans] == [(6,12)]
+    split = qc.inspect_video(clip, cuts=[9/24])
+    assert "repeated_frames" not in {issue["code"] for issue in split["issues"]}

@@ -34,3 +34,6 @@ include = ["silver_screen*"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-ra"
+
+[tool.setuptools.package-data]
+silver_screen = ["stage/*"]
