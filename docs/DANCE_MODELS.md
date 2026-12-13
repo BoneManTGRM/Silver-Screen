@@ -37,6 +37,22 @@ Record the model revision, seed, measured native frame count, dimensions, frame 
 
 Open **Create → Dance Studio** or the authenticated `/dance` route. Choose a private pose from the unlocked pack or a session-only still. Use **Score the routine** to generate the beat, five-take cue sheet and 360 performance samples for the default round. Save the WAV and use it to rehearse the full driver. Keep the camera steady. For the reference, use constant-frame-rate MP4 or MOV at 24 fps or above. Keep the shot timings, attitude and final eye contact in the recording itself. Facial curves are for export to a compatible rig. The video model receives motion video and timed language, not those curves.
 
+### Choosing the two photographs
+
+For **Create routine**, start with **Standing + floor · private photos** and compare the two thumbnails to your originals. This option reads Call-out and Footwork from the authenticated cast. To use two specific files, select **Standing + floor · session uploads**. Choose the standing hand-by-ear photo in the first field and the low extended-sneaker photo in the second. Changing either photo requires a new score and take review. Photos are excluded from the downloadable timing sheet.
+
+Wan-Animate-2 takes one identity photo per shot. The first move selects the photo. Toprock and Indian step use the standing photo. Floorwork, power moves and freezes use the floor photo. A local face check verifies each selected Chispa input against its compressed worker copy before authorizing a request. It cannot prove that the two originals depict the same person. Verify both thumbnails before rendering.
+
+Review checks each take against its selected photo again. A cut with no usable comparison blocks acceptance. The signature ending requires a match during its last half-second. Check eye contact and the smile yourself. Low light, profile views and spins can cause false rejections. A face match alone cannot establish photographic realism or correct motion.
+
+### What each preview shows
+
+* In **Create routine**, select an unlocked private pose and tap **Score the routine → Preview still photos with music**. The phone can play and save a 540 × 960 MP4 with the private stills cut to the score. The label at the top names the photo. The bottom label names the planned move. Several moves can share a photo. This preview cannot demonstrate movement or qualify a take for delivery.
+* **Camera guide only · no dancer** shows a stage and framing. It contains no character. The optional tracked rehearsal after reference inspection draws the measured skeleton.
+* Use the take controls for motion transfer. Only a reviewed, assembled performance belongs in the final video. Keep downloaded previews private just like the source photos.
+
+### Reviewing a take
+
 **Create routine** checks the entire driver before showing the per-take controls. A power move needs evidence of a coherent low revolution. Review at both speeds and confirm technique, timing and rights. An authorized operator can import a matching native take or approve one GPU call. Save the job ID before leaving the page. After reconnecting, restore the same inputs, select the same take and use **Resume an existing render ID**. Recovered footage must still pass inspection. Keep copies of the inputs and accepted take IDs. The active edit, approvals and uploads live in the browser session's server memory and can be lost on restart. A completed Modal job uses the existing private clip archive.
 
 **Inspect and repair** also works without a driver or a GPU. Choose the flagged interval, adjust its inclusive frame boundaries, and upload a same-size, same-cadence replacement with exactly that many frames. Only an edit that removes defects without adding new ones replaces the working copy. The video is re-encoded with the original audio stream. Review the final cut before saving. This path can check visible consistency but cannot identify a named step from footage alone.

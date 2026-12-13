@@ -6,6 +6,7 @@ from hashlib import sha256
 import streamlit as st
 
 from silver_screen import chispa, dance_studio as studio, dance_tools as tools
+from silver_screen.dance_identity import pair_signature, photo_for_take, validated_photo
 from silver_screen.dance_stage import CAMERAS, ENVIRONMENTS
 from silver_screen.dance_motion import MOVES
 from silver_screen.dance_performance import COMBINATIONS, EXPRESSIONS
@@ -13,6 +14,12 @@ from silver_screen.dance_performance import COMBINATIONS, EXPRESSIONS
 
 def show_report(report):
     st.caption(f'{report["frames"]} frames inspected · {report["active_fraction"]:.0%} estimated activity')
+    identity_review = report.get("identity_review")
+    if identity_review and (identity_review.get("compared_frames") or
+                            any(i["code"].startswith(("identity", "closing_face")) for i in report["issues"])):
+        st.caption(f'Face match in {identity_review["matched_frames"]} of '
+                   f'{identity_review["compared_frames"]} comparable frames. '
+                   'Check the face, braids and outfit at both speeds.')
     coverage = report.get("anatomy_coverage")
     if coverage:
         st.caption(f'Both hands tracked in {coverage["both_hands_frames"]} frames · '
@@ -38,23 +45,78 @@ def review(data, key, slot):
     return False
 
 
-def identity():
+PRIVATE_PAIR = "Standing + floor · private photos"
+UPLOAD_PAIR = "Standing + floor · session uploads"
+
+
+def show_photo(data, caption):
+    from io import BytesIO
+    from PIL import Image, ImageOps
+
+    with Image.open(BytesIO(data)) as source:
+        thumb = ImageOps.exif_transpose(source).convert("RGB")
+        thumb.thumbnail((260, 460))
+        thumb.info.clear()
+        st.image(thumb, width=125, caption=caption)
+
+
+def photo_upload(label):
+    still = st.file_uploader(label, type=["jpg", "jpeg", "png"], max_upload_size=20)
+    if not still:
+        return None
+    try:
+        return validated_photo(still.getvalue())
+    except ValueError as exc:
+        st.warning(str(exc))
+        return None
+
+
+def identity(mode):
     character = st.selectbox("Character", ["Lucía “Chispa” Reyes", "Authorized adult performer"])
-    default = character.startswith("Lucía")
-    if default:
-        anchors = chispa.available_moves()
-        pose = st.selectbox("Private identity anchor", ["Toprock", "Call-out", "Footwork", "Freeze", "Session upload"])
-        path = anchors.get(pose)
-        anchor = path.read_bytes() if path else None
-        if pose == "Session upload":
-            still = st.file_uploader("Chispa full-body still for this session", type=["jpg","jpeg","png"])
-            anchor = still.getvalue() if still else None
-        elif not anchor:
-            st.caption("Chispa is locked on this server. Music and planning are available.")
+    if not character.startswith("Lucía"):
+        return False, photo_upload("Authorized full-body identity image"), None, None
+    anchors = chispa.available_moves()
+
+    def private_photo(key):
+        path = anchors.get(key)
+        try:
+            return path.read_bytes() if path else None
+        except OSError:
+            return None
+
+    options = [*chispa.MOVES, "Session upload"]
+    if mode == "Create routine":
+        options = [PRIVATE_PAIR, UPLOAD_PAIR, *options]
+    pose = st.selectbox("Private identity anchor", options)
+    if pose in (PRIVATE_PAIR, UPLOAD_PAIR):
+        private = pose == PRIVATE_PAIR
+        if private:
+            standing, floor = private_photo("Call-out"), private_photo("Footwork")
+        else:
+            standing = photo_upload("Standing photo · hand by ear")
+            floor = photo_upload("Floor photo · red sneaker extended")
+        if not standing or not floor:
+            st.caption("Both photos are required for paired rendering. You can still score the routine.")
+            return True, None, None, None
+        first, second = st.columns(2)
+        with first:
+            show_photo(standing, "Standing moves")
+        with second:
+            show_photo(floor, "Floorwork and freezes")
+        st.caption("Each take uses one photo of Chispa. The dance video supplies movement only. "
+                   "Select session uploads to use your own two originals.")
+        return True, standing, "Call-out" if private else None, floor
+    if pose == "Session upload":
+        anchor = photo_upload("Chispa full-body still for this session")
+        server_pose = None
     else:
-        upload = st.file_uploader("Authorized full-body identity image", type=["png", "jpg", "jpeg"])
-        anchor = upload.getvalue() if upload else None
-    return default, anchor
+        anchor = private_photo(pose)
+        server_pose = pose if anchor else None
+        if not anchor:
+            st.caption("Chispa is locked on this server. Music and planning are available.")
+    if anchor:
+        show_photo(anchor, "Identity reference")
+    return True, anchor, server_pose, None
 
 
 LOCATIONS = {
@@ -70,8 +132,8 @@ WARDROBE = [
 ]
 
 
-def settings(default, anchor, mode):
-    wardrobe = st.selectbox("Clothing", WARDROBE if default else [
+def settings(default, anchor, mode, server_pose, floor):
+    wardrobe = st.selectbox("Clothing", [WARDROBE[-1], *WARDROBE[:-1]] if default else [
         "Match the selected photo exactly", "Track jacket and joggers", "T-shirt and loose dance trousers"])
     st.caption("Use a matching still for reliable wardrobe continuity. Clothing changes are model directions.")
     style = st.selectbox("Dance style", ["Breaking · battle", "Breaking · funk", "Breaking · power",
@@ -105,7 +167,10 @@ def settings(default, anchor, mode):
     bpm = None if auto else st.number_input("BPM", 60, 200, 120)
     args = (duration, bpm, moves, expression, energy, style, difficulty, camera, location, quality, default, wardrobe, environment,
             30 if mode == "Freestyle" else studio.FPS)
-    signature = sha256(repr(args).encode() + (anchor or b"") + (song.getvalue() if song else b"")).hexdigest()
+    signature = sha256(repr((mode, args, pair_signature(anchor, floor))).encode()
+                       + (song.getvalue() if song else b"")).hexdigest()
+    if st.session_state.get("dance_score", (None,))[0] != signature:
+        st.session_state.pop("pose_storyboard", None)
     if moves is not None and (not moves or duration < .45*len(moves)):
         st.info("Choose moves and allow at least 0.45 seconds per move.")
         st.stop()
@@ -121,6 +186,8 @@ def settings(default, anchor, mode):
     st.audio(audio, format=song.type if song else "audio/wav")
     if not custom:
         st.download_button("Save original stereo beat", audio, "break.wav", "audio/wav")
+    if mode == "Create routine" and server_pose:
+        tools.preview_chispa(signature, sheet, audio, server_pose, anchor, floor)
     tools.preview_stage(sheet, audio)
     for s in sheet["shots"]:
         with st.expander(f'{s["start"]:g}–{s["end"]:g} s   ·   {s["move"]}'):
@@ -130,20 +197,24 @@ def settings(default, anchor, mode):
     return signature, sheet, audio, anchor
 
 
-def takes(state, sheet, anchor, video, approved_driver, auto):
+def takes(state, sheet, anchor, video, approved_driver, auto, floor=None):
     labels = [f'{i+1}  ·  {s["start"]:g}–{s["end"]:g} s  ·  {", ".join(dict.fromkeys(s["moves"]))}'
               for i, s in enumerate(sheet["takes"])]
     index = st.selectbox("Take to render or replace", range(len(labels)), format_func=labels.__getitem__)
+    take = sheet["takes"][index]
+    selected = photo_for_take(take, anchor, floor) if floor else anchor
+    show_photo(selected, "Photo used for this take and its identity check")
     key = state["id"] + str(index)
     jobs = state["jobs"]
     if index not in jobs:
         ready = studio.modal_configured() or os.getenv("SILVER_SCREEN_COMFYUI_URL")
         if ready:
+            usable = tools.photo_ready(sheet, selected)
             tools.cost_notice("Wan-Animate-2")
             pay = st.checkbox("I approve rendering charges and sending both references to my configured worker.",
                               key="pay"+key+str(state["attempt"]))
-            if st.button("Render this take", disabled=not (pay and approved_driver)):
-                jobs[index] = studio.submit(sheet, index, anchor, video, state["driver"],
+            if st.button("Render this take", disabled=not (pay and approved_driver and usable)):
+                jobs[index] = studio.submit(sheet, index, selected, video, state["driver"],
                                             approved=pay, reviewed=approved_driver)
                 state["attempt"] += 1
                 st.rerun()
@@ -171,9 +242,12 @@ def takes(state, sheet, anchor, video, approved_driver, auto):
         state["candidates"][index] = upload.getvalue()
     data = state["candidates"].get(index)
     if data:
+        if index in state["accepted"] and state["accepted"][index][0] != data:
+            del state["accepted"][index]
+            state.pop("master", None)
         token = key + sha256(data).hexdigest()
         if token not in state["qc"] and (auto or st.button("Inspect take")):
-            state["qc"][token] = studio.check_take(data, sheet, index, anchor, state["driver"])
+            state["qc"][token] = studio.check_take(data, sheet, index, selected, state["driver"])
         if token in state["qc"]:
             report = state["qc"][token]
             show_report(report)
@@ -184,8 +258,11 @@ def takes(state, sheet, anchor, video, approved_driver, auto):
     st.write("Accepted takes · " + (", ".join(str(i+1) for i in sorted(state["accepted"])) or "None"))
     if len(state["accepted"]) == len(labels):
         hd = st.checkbox("Deliver at 1080 × 1920 with spatial upscale", True)
+        if state.get("master_hd") != hd:
+            state.pop("master", None)
+            state["master_hd"] = hd
         if st.button("Assemble, mix and inspect every frame", disabled=not approved_driver):
-            state["master"] = studio.assemble(sheet, state["accepted"], state["audio"], anchor, hd)
+            state["master"] = studio.assemble(sheet, state["accepted"], state["audio"], anchor, hd, floor=floor)
         if "master" in state:
             movie, metadata, qc = state["master"]
             st.json(metadata)
@@ -248,12 +325,14 @@ def main():
                 "Compare": "Measure three native renders against the same five seconds.",
                 "Inspect and repair": "Replace faulty frames with a matching take.",
                 "Captions": "Transcribe locally and finish your vertical video."}[mode])
-    default, anchor = identity()
+    default, anchor, server_pose, floor = identity(mode)
+    if mode != "Create routine" or not server_pose:
+        st.session_state.pop("pose_storyboard", None)
     if mode == "Captions":
         return tools.captions(anchor, review, show_report)
     if mode == "Inspect and repair":
         return inspect_existing(anchor)
-    signature, sheet, audio, anchor = settings(default, anchor, mode)
+    signature, sheet, audio, anchor = settings(default, anchor, mode, server_pose, floor)
     if mode == "Freestyle":
         return tools.freestyle(signature, sheet, audio, anchor, review, show_report)
     st.subheader("Reference dance video")
@@ -289,7 +368,7 @@ def main():
     if anchor and mode == "Compare":
         tools.compare(sheet, state, anchor, video, seen and approved, review)
     elif anchor:
-        takes(state, sheet, anchor, video, seen and approved, auto)
+        takes(state, sheet, anchor, video, seen and approved, auto, floor)
     else:
         st.info("A full-body identity reference is required for take inspection and rendering.")
 

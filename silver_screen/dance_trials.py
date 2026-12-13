@@ -45,6 +45,8 @@ def submit_trial(model, sheet, start, seed, anchor, audio, *, approved, reviewed
     elif (duration != 5 or not video or not driver or not driver[0]["passed"]
           or driver[0]["digest"] != sha256(video).hexdigest()):
         raise ValueError("Compare against a verified five-second reference window.")
+    if sheet.get("require_identity") and not studio.photo_ready(anchor):
+        raise ValueError("Choose a clear, single-person reference before rendering.")
     trial = trial_plan(sheet, start, duration)
     photo = image_to_data_url(io.BytesIO(anchor), max_bytes=1_000_000)
     if not photo:
@@ -77,7 +79,9 @@ def submit_trial(model, sheet, start, seed, anchor, audio, *, approved, reviewed
 def check_freestyle(clip, sheet, duration, anchor):
     """Compare native cadence, activity, power attempts and real audio accents."""
     frames = 149 * (duration // 5)
-    report, poses = studio.inspect(clip, frames/30, anchor=anchor, minimum=.85)
+    report, poses = studio.inspect(clip, frames/30, anchor=anchor, minimum=.85,
+                                    require_identity=sheet.get("require_identity", False),
+                                    closing_face=sheet.get("closing_face", False))
     if (report["frames"] != frames or abs(report["fps"] - 30) > .001
             or (report["width"], report["height"]) != tuple(sheet["size"])):
         report["issues"].append(dict(code="native_format_mismatch"))

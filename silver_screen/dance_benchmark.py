@@ -15,7 +15,11 @@ def _measure(data, sheet, start, end, anchor, driver):
     reference, track = driver
     # The Dancer 5 s window is 149/30 s. Inspect every native frame including
     # overhang, but restrict timing and pose comparisons to the scored window.
-    report, poses = studio.inspect(data, None, anchor=anchor)
+    options = {}
+    if sheet.get("require_identity"):
+        options = dict(require_identity=True, closing_face=bool(
+            sheet.get("closing_face") and end == sheet["duration"]))
+    report, poses = studio.inspect(data, None, anchor=anchor, **options)
     fps = report["fps"]
     aspect = report["width"] / report["height"]
     frames = report["frames"]
@@ -94,7 +98,8 @@ def benchmark(sheet, start, anchor, driver, clips, *, duration=5):
             results.append(dict(approach=name, status="unreadable"))
             reasons.add("unreadable")
             continue
-        reasons.update(codes & {"duration_mismatch", "pose_unavailable", "reference_pose_incomplete"})
+        reasons.update(codes & {"duration_mismatch", "pose_unavailable", "reference_pose_incomplete",
+                                "identity_unverified", "identity_review_failed"})
         native_formats.add((row["width"], row["height"], row["fps"], row["frames"]))
         expected_fps = formats()[name]
         row.update(expected_fps=expected_fps, matches_pipeline_fps=abs(row["fps"]-expected_fps) < .001,

@@ -22,7 +22,7 @@ import numpy as np
 from PIL import Image
 
 from .dance_anatomy import PoseTracker, SEGMENTS, TRACKED_JOINTS
-from .face_review import COMPARATOR_FILE, DETECTOR_FILE, FaceReviewer
+from .face_review import COMPARATOR_FILE, DETECTOR_FILE, FaceReviewer, _SIMILARITY
 from .hand_review import MODEL_DIR
 
 
@@ -129,6 +129,11 @@ def _appearance(rgb, points):
         pixels = cv2.cvtColor(rgb[y:y+h, x:x+w], cv2.COLOR_RGB2YCrCb)[mask > 0]
         features[region] = np.median(pixels[:, 1:], axis=0)
     return features
+
+
+def _rgb8(image):
+    return (isinstance(image, np.ndarray) and image.ndim == 3 and image.size > 0
+            and image.shape[2] == 3 and image.dtype == np.uint8)
 
 
 def _face_reviewer(reference):
@@ -243,8 +248,16 @@ def _runs(indices):
 
 
 def inspect_video(path, *, cuts=(), expected_seconds=None, reference_rgb=None, min_active_fraction=0.,
-                  pose_sink: list | None = None):
-    """Inspect all presentation frames. Intervals are half-open in seconds."""
+                  pose_sink: list | None = None, require_identity=False, closing_face=False,
+                  segment_references=None):
+    """Inspect all presentation frames. Intervals are half-open in seconds.
+
+    Require a visible face comparison per cut when require_identity is set.
+    closing_face independently requires a match in the last half-second of
+    the final shot. Neither option substitutes appearance color for a match.
+    segment_references overrides the shared reference with one RGB8 photo
+    per cut interval, in chronological order.
+    """
     v = _probe(path)
     if not 0 <= min_active_fraction <= 1:
         raise ValueError("Motion threshold must be between zero and one.")
@@ -263,16 +276,36 @@ def inspect_video(path, *, cuts=(), expected_seconds=None, reference_rgb=None, m
         "all_reference_segments_frames": 0,
         "balance_frames": 0,
     }
-    reviewer = _face_reviewer(reference_rgb)
+    if segment_references is not None:
+        if len(segment_references) != len(boundaries)-1:
+            raise ValueError("Provide exactly one identity photo per cut interval.")
+        if not all(_rgb8(photo) for photo in segment_references):
+            raise ValueError("Each segment reference must be a nonempty RGB8 image.")
+    elif not _rgb8(reference_rgb):
+        reference_rgb = None
+    reviewers_available = []
+    reviewer = None
+    face_comparisons = set()
+    face_matches = set()
     baseline = {}
     with ExitStack() as stack:
         for i, rgb in enumerate(_decode(path, v)):
             if i in boundaries:
                 stack.close()
+                if segment_references is not None:
+                    reference_rgb = segment_references[len(reviewers_available)]
+                if i == 0 or segment_references is not None:
+                    try:
+                        reviewer = _face_reviewer(reference_rgb) if reference_rgb is not None else None
+                    except (cv2.error, OSError, ValueError, RuntimeError):
+                        if not (require_identity or closing_face):
+                            raise
+                        reviewer = None
+                reviewers_available.append(reviewer is not None)
                 tracker = stack.enter_context(PoseTracker(v.fps, reference_rgb))
                 continuity = _Continuity(v.fps)
                 last_seen = dict.fromkeys(TRACKED_JOINTS, i - 1)
-                if i == 0 and reference_rgb is not None:
+                if (i == 0 or segment_references is not None) and reference_rgb is not None:
                     baseline = _appearance(reference_rgb, tracker.reference_points)
             result = tracker.inspect(rgb)
             points = result["points"]
@@ -311,18 +344,40 @@ def inspect_video(path, *, cuts=(), expected_seconds=None, reference_rgb=None, m
                     checked[key] += 1
                     if np.linalg.norm(features[key] - baseline.setdefault(key, features[key])) > threshold:
                         issues.add(key + "_appearance_drift")
-            if reviewer:
-                score = reviewer._frame_score(Image.fromarray(rgb))
-                if score is not None:
+            if reviewer is not None:
+                try:
+                    score = reviewer._frame_score(Image.fromarray(rgb))
+                except (cv2.error, OSError, ValueError, RuntimeError):
+                    issues.add("identity_review_failed")
+                    score = None
+                if score is not None and math.isfinite(score):
+                    face_comparisons.add(i)
                     checked["face_model"] += 1
-                    if score < .76:
+                    if score < _SIMILARITY:
                         issues.add("identity_drift")
+                    else:
+                        face_matches.add(i)
             if continuity.observe(rgb, points, features.get("landmarks"), issues):
                 activity.add(i)
             if continuity.repeats >= max(3, math.ceil(.25*v.fps)):
                 failures["repeated_frames"].update(range(i-continuity.repeats+1, i+1))
             for code in issues:
                 failures[code].add(i)
+    compared_by_segment = []
+    for a, b in zip(boundaries, boundaries[1:]):
+        count = len(face_comparisons.intersection(range(a, b)))
+        compared_by_segment.append(count)
+        if require_identity and not count:
+            failures["identity_unverified"].update(range(a, b))
+    closing_start = max(boundaries[-2], v.frames - max(1, round(v.fps * .5)))
+    closing = range(closing_start, v.frames)
+    closing_matches = len(face_matches.intersection(closing))
+    if closing_face and not closing_matches:
+        failures["closing_face_unverified"].update(closing)
+    identity = dict(reviewer_available=all(reviewers_available), reviewer_by_segment=reviewers_available,
+                    compared_frames=len(face_comparisons), matched_frames=len(face_matches),
+                    mismatched_frames=len(face_comparisons) - len(face_matches),
+                    compared_by_segment=compared_by_segment, closing_matched_frames=closing_matches)
     intervals = set(range(v.frames)).difference(boundaries)
     fraction = len(activity) / max(1, len(intervals))
     if fraction < min_active_fraction:
@@ -340,6 +395,7 @@ def inspect_video(path, *, cuts=(), expected_seconds=None, reference_rgb=None, m
 
     return dict(passed=not failures, frames=v.frames, width=v.width, height=v.height, fps=v.fps,
                 active_fraction=fraction, appearance_frames=dict(checked), anatomy_coverage=coverage,
+                identity_review=identity,
                 issues=[dict(code=code, **span(a, b)) for code in sorted(failures) for a, b in _runs(failures[code])],
                 repairs=[span(a, b) for a, b in spans])
 

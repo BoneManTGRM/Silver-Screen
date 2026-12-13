@@ -18,6 +18,8 @@ def chispa_prompt() -> str:
     """Reuse the authenticated cast's public description without reading images."""
     cast = starter_payload("chispa")
     return (
+        "Live-action photographic footage of the same adult woman in the reference photo. "
+        "Keep her face, stature, limb proportions and real skin texture through rotations. "
         f"{cast['lead_name']}. {cast['lead_appearance']}. {cast['wardrobe']}. "
         f"{cast['identity_invariants']}. Preserve the cheek stars and the tracksuit fit."
     )

@@ -22,6 +22,8 @@ def routine(monkeypatch):
     def spawn(kind, prompt, settings):
         calls.append((kind, prompt, settings))
         return SimpleNamespace(object_id="job-1")
+    # Simulate a verified still for the worker plumbing. No portrait goes in this fixture.
+    monkeypatch.setattr(studio, "photo_ready", lambda anchor: anchor == buf.getvalue())
     monkeypatch.setattr(studio, "modal_configured", lambda: True)
     monkeypatch.setattr(studio, "modal_function", lambda *a, **kw: (None, SimpleNamespace(spawn=spawn)))
     monkeypatch.setattr(studio.motion, "trim_reference", lambda path, start, end, fps: (start,end,fps))

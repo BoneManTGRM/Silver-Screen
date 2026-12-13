@@ -8,11 +8,64 @@ import streamlit as st
 from . import dance_studio as studio, dance_trials as trials
 
 
+def photo_ready(sheet, anchor):
+    """Keep only the latest input digest and a boolean in this session."""
+    if not sheet.get("require_identity") or not anchor:
+        return bool(anchor)
+    digest = sha256(anchor).digest()
+    entry = st.session_state.get("photo_ready")
+    if not entry or entry[0] != digest:
+        entry = digest, studio.photo_ready(anchor)
+        st.session_state["photo_ready"] = entry
+    if not entry[1]:
+        st.warning("The local face check could not verify this photo after encoding. "
+                   "Check the face models and use a clear photo of one person. Rendering is disabled.")
+    return entry[1]
+
+
+def preview_chispa(signature, sheet, audio, server_pose, anchor, floor=None):
+    """Expose a labeled photo edit only for the current unlocked server cast."""
+    from . import chispa, dance_storyboard
+
+    cached = st.session_state.pop("pose_storyboard", None)
+    paths = chispa.available_moves()
+    if not anchor or server_pose not in paths:
+        return
+    st.caption("Still-photo storyboard · Chispa’s poses cut to the selected music. "
+               "This previews timing only. No dance motion is generated or billed.")
+    requested = st.button("Preview still photos with music")
+    if not requested and not cached:
+        return
+    try:
+        stills = {name: path.read_bytes() for name, path in paths.items() if name in chispa.MOVES}
+    except OSError:
+        st.info("Chispa’s server poses are unavailable. Select an unlocked pose to continue.")
+        return
+    if stills.get(server_pose) != anchor:
+        return
+    if floor:
+        if stills.get("Footwork") != floor:
+            return
+        stills = {"Call-out": anchor, "Footwork": floor}
+    key = (signature, server_pose, sha256(audio).digest(),
+           tuple((name, sha256(data).digest()) for name, data in sorted(stills.items())))
+    if cached and cached[0] == key:
+        preview = cached[1]
+    elif requested:
+        with st.spinner("Editing the pose storyboard and mixing the soundtrack…"):
+            preview = dance_storyboard.storyboard(stills, sheet, audio)
+    else:
+        return
+    st.session_state["pose_storyboard"] = key, preview
+    st.video(preview, width=360)
+    st.download_button("Save pose storyboard", preview, "chispa-pose-preview.mp4", "video/mp4")
+
+
 def preview_stage(sheet, audio):
     from .dance_stage import stage_export, stage_html
-    if st.toggle("Rehearse the camera in 3D"):
+    if st.toggle("Camera guide only · no dancer"):
         args = (sheet, sheet["camera"], sheet["environment"])
-        st.caption("Beat-synced framing guide. The video model interprets camera direction independently.")
+        st.caption("This framing guide contains no person. Camera movement is a preview only.")
         st.components.v1.html(stage_html(*args, audio=audio), height=630, scrolling=True)
         st.download_button("Save camera and graphics project", stage_export(*args),
                            "stage.zip", "application/zip")
@@ -55,10 +108,11 @@ def trial_job(state, model, sheet, start, seed, anchor, audio, reviewed, *,
             del jobs[model]
             st.rerun()
     elif ready:
+        usable = photo_ready(sheet, anchor)
         cost_notice(model)
         pay = st.checkbox("I authorize one billable job on my worker and transfer of the selected inputs.",
                           key="authorize"+key+str(state["attempt"]))
-        if st.button("Generate one clip", type="primary", disabled=not (reviewed and pay and anchor)):
+        if st.button("Generate one clip", type="primary", disabled=not (reviewed and pay and usable)):
             jobs[model] = trials.submit_trial(model, sheet, start, seed, anchor, audio,
                 approved=pay, reviewed=reviewed, duration=duration, video=video, driver=driver,
                 freestyle=freestyle)

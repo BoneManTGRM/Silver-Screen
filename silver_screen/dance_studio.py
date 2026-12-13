@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 import io
+import base64
 from pathlib import Path
 import secrets
 import subprocess
@@ -13,6 +14,7 @@ from PIL import Image, ImageOps
 
 from . import dance_motion as motion, dance_music as music, dance_performance as performance
 from .ai_video import image_to_data_url
+from .dance_identity import photo_for_take
 from .modal_renderer import ModalComfyUIClient, modal_configured, modal_function
 
 FPS = 24
@@ -55,6 +57,7 @@ def plan(audio, duration, bpm, moves, expression, energy, style, difficulty, cam
             direction + f"Accent beats at {accents} seconds. {take['motion']} "
             + performance.performance_prompt(a, b, **cues))
     return dict(duration=duration, fps=fps, size=QUALITY[quality], music=score, shots=shots,
+                require_identity=bool(chispa), closing_face=bool(chispa and not shots[-1]["active"]),
                 direction=direction, energy=energy, expression=expression, wardrobe=wardrobe,
                 camera=camera, environment=environment,
                 takes=takes, performance=performance.performance_track(fps=fps, **cues))
@@ -93,21 +96,48 @@ def anchor_rgb(anchor):
         return np.array(ImageOps.exif_transpose(image).convert("RGB"))
 
 
-def inspect(data, seconds, cuts=(), anchor=None, minimum=0.):
+def photo_ready(anchor):
+    """Locally check that encoding the reference preserves one comparable face."""
+    from .dance_temporal import _face_reviewer
+    from .face_review import _SIMILARITY
+
+    if not anchor:
+        return False
+    reviewer = _face_reviewer(anchor_rgb(anchor))
+    if reviewer is None or len(reviewer.reference) != 1:
+        return False
+    payload = image_to_data_url(io.BytesIO(anchor), max_bytes=1_000_000)
+    if not payload:
+        return False
+    with Image.open(io.BytesIO(base64.b64decode(payload.split(",", 1)[1]))) as image:
+        score = reviewer._frame_score(image)
+    return score is not None and np.isfinite(score) and score >= _SIMILARITY
+
+
+def inspect(data, seconds, cuts=(), anchor=None, minimum=0., *, require_identity=False,
+            closing_face=False, segment_photos=None):
     from .dance_temporal import inspect_video
     poses = []
     rgb = anchor_rgb(anchor)
+    references = None
+    if segment_photos is not None:
+        decoded = {photo: anchor_rgb(photo) for photo in set(segment_photos)}
+        references = [decoded[photo] for photo in segment_photos]
     with TemporaryDirectory() as root:
         path = Path(root, "take.mp4")
         path.write_bytes(data)
         report = inspect_video(path, cuts=cuts, expected_seconds=seconds,
-                               min_active_fraction=minimum, reference_rgb=rgb, pose_sink=poses)
+                               min_active_fraction=minimum, reference_rgb=rgb, pose_sink=poses,
+                               require_identity=require_identity, closing_face=closing_face,
+                               segment_references=references)
     return report, poses
 
 
 def check_take(data, sheet, index, anchor, driver):
     take = sheet["takes"][index]
-    report, poses = inspect(data, take["end"] - take["start"], anchor=anchor)
+    report, poses = inspect(data, take["end"] - take["start"], anchor=anchor,
+                            require_identity=sheet.get("require_identity", False),
+                            closing_face=sheet.get("closing_face", False) and index == len(sheet["takes"])-1)
     ref, track = driver
     match = match_motion(track, poses, take["start"], ref["fps"], ref["width"]/ref["height"])
     report["motion_match"] = match
@@ -132,6 +162,8 @@ def submit(sheet, index, anchor, video, driver, *, approved, reviewed):
             and report["digest"] == sha256(video).hexdigest()):
         raise ValueError("Approval and verified references are required.")
     take = sheet["takes"][index]
+    if sheet.get("require_identity") and not photo_ready(anchor):
+        raise ValueError("Choose a clear, single-person reference before rendering.")
     image = image_to_data_url(io.BytesIO(anchor), max_bytes=1_000_000)
     if not image:
         raise ValueError("Could not prepare identity reference.")
@@ -159,7 +191,7 @@ def fetch(job, *, stats=None):
         return client.read_output(prediction)
 
 
-def assemble(sheet, accepted, audio, anchor, full_hd):
+def assemble(sheet, accepted, audio, anchor, full_hd, *, floor=None):
     """Join exact-frame accepted takes, then recheck the encoded delivery."""
     with TemporaryDirectory() as root:
         files = []
@@ -176,7 +208,10 @@ def assemble(sheet, accepted, audio, anchor, full_hd):
         data, info = music.deliver_video(Path(root, "joined.mp4").read_bytes(), audio,
                                          sheet["duration"], full_hd=full_hd)
     cuts = [s["start"] for s in sheet["takes"][1:]]
-    report, _ = inspect(data, sheet["duration"], cuts, anchor, .85)
+    photos = [photo_for_take(take, anchor, floor) for take in sheet["takes"]] if floor else None
+    report, _ = inspect(data, sheet["duration"], cuts, anchor, .85, segment_photos=photos,
+                        require_identity=sheet.get("require_identity", False),
+                        closing_face=sheet.get("closing_face", False))
     return data, info, report
 
 
@@ -186,7 +221,9 @@ def slow_motion(data):
         Path(root, "input.mp4").write_bytes(data)
         subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-xerror", "-protocol_whitelist",
                         "file", "-f", "mov", "-i", "input.mp4", "-map", "0:v:0", "-an",
-                        "-vf", "scale=432:-2,setpts=4*(PTS-STARTPTS)", "-fps_mode", "vfr",
+                        "-vf", "scale=432:-2", "-fps_mode", "passthrough",
+                        # Stretch packet duration too, including the last frame on FFmpeg 7.
+                        "-bsf:v", "setts=pts=PTS*4:dts=DTS*4:duration=DURATION*4",
                         "-c:v", "libx264", "-threads", "2", "-pix_fmt", "yuv420p",
                         "-movflags", "+faststart", "review.mp4"], cwd=root, check=True, timeout=120)
         return Path(root, "review.mp4").read_bytes()
