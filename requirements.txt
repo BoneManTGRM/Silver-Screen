@@ -5,3 +5,5 @@ moviepy>=1.0.3,<3
 imageio>=2.34,<3
 imageio-ffmpeg>=0.5,<1
 cryptography>=46,<51
+mediapipe==0.10.32
+opencv-contrib-python>=4.11,<5

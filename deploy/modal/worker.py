@@ -160,6 +160,8 @@ def edit_image(kind: str, prompt: str, settings: dict) -> bytes | dict:
     retries=0, volumes={str(CLIPS_MOUNT): clips_volume},
 )
 def render_wan14(kind: str, prompt: str, settings: dict) -> bytes | dict:
+    if kind == 'dance':
+        return _dance_take(prompt, settings)
     if kind != 'video' or not settings.get('image'):
         raise VideoGenerationError('Wan 2.2 14B requires a starting photo.')
     if not 2 <= settings.get('duration', 0) <= WAN_14B_MAX_SECONDS:
@@ -502,3 +504,38 @@ def _render(
     if save_clip or save_image:
         return _archive_result(result, image=save_image)
     return result if reviews or record_stats else data
+
+
+def _dance_take(prompt: str, settings: dict) -> dict:
+    # Use the existing authenticated worker. Build/deploy and ordinary Wan
+    # requests never fetch animation weights or start a dance prediction.
+    import hashlib
+    from silver_screen.dance_motion import DanceClient
+    from silver_screen.dance_weights import WEIGHTS
+
+    if not settings.get('reference') or not settings.get('image'):
+        raise VideoGenerationError('A dance take requires both references.')
+    for name, (url, digest) in WEIGHTS.items():
+        target = COMFY / 'models' / name
+        if target.exists():
+            continue  # Only installed via atomic rename in this container.
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial = target.with_suffix('.partial')
+        try:
+            subprocess.run(['curl', '-fsSL', '--retry', '2', '--connect-timeout', '20',
+                            '-o', str(partial), url], check=True, timeout=900)
+            checksum = hashlib.sha256()
+            with partial.open('rb') as stream:
+                for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b''):
+                    checksum.update(chunk)
+            if checksum.hexdigest() != digest:
+                raise VideoGenerationError('Dance weights failed verification.')
+            partial.replace(target)
+        finally:
+            partial.unlink(missing_ok=True)
+
+    os.environ['SILVER_SCREEN_COMFYUI_URL'] = 'http://127.0.0.1:8188'
+    with _start_comfy_server():
+        client = DanceClient()
+        data = _render_take(client, prompt, settings, verify_fps=None)
+    return _archive_result({'data': data}, image=False)

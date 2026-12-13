@@ -1,0 +1,349 @@
+"""Local, every-frame dance QC and frame-exact replacement of rejected intervals.
+
+Motion and appearance are screening signals, never proof of identity, correct
+choreography or physically valid motion. Frames and descriptors stay in RAM.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import subprocess
+from collections import defaultdict
+from contextlib import ExitStack
+from dataclasses import dataclass
+from fractions import Fraction
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from .dance_anatomy import PoseTracker
+from .face_review import COMPARATOR_FILE, DETECTOR_FILE, FaceReviewer
+from .hand_review import MODEL_DIR
+
+
+@dataclass(frozen=True)
+class _Video:
+    width: int
+    height: int
+    fps: float
+    frames: int
+
+
+def _input(path):
+    return ["-protocol_whitelist", "file", "-f", "mov", "-i", str(Path(path).resolve(strict=True))]
+
+
+def _probe(path):
+    """Reject unsafe sizes and nonuniform presentation timestamps before repair."""
+    args = ["ffprobe", "-v", "error", "-select_streams", "v:0", *_input(path)]
+
+    def query(fields):
+        result = subprocess.run(
+            [*args, "-show_entries", fields, "-of", "json"],
+            capture_output=True, timeout=45,
+        )
+        if result.returncode:
+            raise ValueError("Could not read local MP4 or MOV.")
+        return json.loads(result.stdout)
+
+    try:
+        info = query("stream=width,height,avg_frame_rate,nb_frames:stream_side_data=rotation")["streams"][0]
+        num, den = map(int, info["avg_frame_rate"].split("/"))
+        rotation = sum(item.get("rotation", 0) for item in info.get("side_data_list", []))
+        if rotation % 90:
+            raise ValueError("Unsupported rotation")
+        width, height = info["width"], info["height"]
+        if rotation % 180:  # Match FFmpeg display orientation for iPhone MOVs.
+            width, height = height, width
+        v = _Video(width, height, num / den, int(info["nb_frames"]))
+    except (KeyError, IndexError, ZeroDivisionError, ValueError) as exc:
+        raise ValueError("Missing video stream, frame count or frame rate.") from exc
+    if not (32 <= min(v.width, v.height) <= max(v.width, v.height) <= 4096
+            and 1 <= v.fps <= 120 and 2 <= v.frames <= 120 * v.fps + 0.5):
+        raise ValueError("Use a clip of at most 120 seconds, 120 fps and 4096 pixels per side.")
+    pts = sorted(float(p.get("pts_time", "nan")) for p in query("packet=pts_time")["packets"])
+    if len(pts) != v.frames or any(not math.isfinite(t) or abs((t - pts[0]) * v.fps - i) > .15
+                                   for i, t in enumerate(pts)):
+        raise ValueError("Expected a complete, constant-frame-rate render.")
+    return v
+
+
+def _decode(path, video):
+    # Keep native frame cadence including duplicates. Scale spatially for inference only.
+    scale = min(1., 960 / max(video.width, video.height))
+    w, h = round(video.width * scale), round(video.height * scale)
+    args = ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "2", *_input(path),
+            "-map", "0:v:0", "-fps_mode", "passthrough", "-vf", f"scale={w}:{h}",
+            "-threads", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            for _ in range(video.frames):
+                data = proc.stdout.read(w * h * 3)
+                if len(data) != w * h * 3:
+                    raise ValueError("Incomplete frame decode.")
+                yield np.frombuffer(data, np.uint8).reshape(h, w, 3)
+            if proc.stdout.read(1) or proc.wait(timeout=15):
+                raise ValueError("Could not verify every frame.")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def _visible(points, shape):
+    h, w = shape[:2]
+    return {key: np.array([x * w, y * h]) for key, (x, y, _, confidence) in points.items()
+            if confidence >= .6 and 0 <= x < 1 and 0 <= y < 1}
+
+
+def _appearance(rgb, points):
+    """Measure cheek/wardrobe chroma and face shape in a rotating eye frame."""
+    p = _visible(points, rgb.shape)
+    features = {}
+    regions = {
+        "clothing": ("left_shoulder", "right_shoulder", "right_hip", "left_hip"),
+        "face": ("left_eye", "right_eye", "mouth_right", "mouth_left"),
+    }
+    for region, names in regions.items():
+        if not all(k in p for k in names):
+            continue
+        polygon = np.array([p[k] for k in names])
+        if region == "face" and "nose" in p:
+            axis = polygon[1] - polygon[0]
+            size = np.linalg.norm(axis)
+            if size < 6:
+                continue
+            basis = np.array([axis, [-axis[1], axis[0]]]) / size**2
+            offsets = [p["nose"], polygon[2:].mean(0)] - polygon[:2].mean(0)
+            features["landmarks"] = (offsets @ basis.T).ravel()
+        contour = cv2.convexHull(np.int32(.8 * polygon + .2 * polygon.mean(0)))
+        if cv2.contourArea(contour) < 20:
+            continue
+        x, y, w, h = cv2.boundingRect(contour)
+        mask = np.zeros((h, w), np.uint8)
+        cv2.fillConvexPoly(mask, contour - (x, y), 1)
+        pixels = cv2.cvtColor(rgb[y:y+h, x:x+w], cv2.COLOR_RGB2YCrCb)[mask > 0]
+        features[region] = np.median(pixels[:, 1:], axis=0)
+    return features
+
+
+def _face_reviewer(reference):
+    # Reuse the private renderer's optional YuNet/SFace weights when installed.
+    directory = MODEL_DIR if MODEL_DIR.is_dir() else Path.home() / ".cache/silver-screen/dance"
+    if reference is None or not all((directory / name).is_file() for name in (DETECTOR_FILE, COMPARATOR_FILE)):
+        return None
+    photo = BytesIO()
+    Image.fromarray(reference).save(photo, "PNG")
+    reviewer = FaceReviewer(directory, photo.getvalue())
+    return reviewer if reviewer.reference else None
+
+
+def _flow(previous, current, joints):
+    """Estimate screen-space camera translation outside the performer hull."""
+    flow = cv2.calcOpticalFlowFarneback(previous, current, None, .5, 3, 15, 3, 5, 1.2, 0)
+    body = np.zeros_like(previous)
+    if len(joints) >= 3:
+        cv2.fillConvexPoly(body, cv2.convexHull(np.int32(list(joints.values()))), 1)
+        body = cv2.dilate(body, np.ones((15, 15), np.uint8))
+    background = body == 0
+    if background.mean() < .1:
+        background[:, :max(1, current.shape[1] // 12)] = True
+        background[:, -max(1, current.shape[1] // 12):] = True
+    camera = np.median(flow[background], axis=0)
+    adjusted = cv2.warpAffine(previous, np.float32([[1, 0, camera[0]], [0, 1, camera[1]]]),
+                              current.shape[::-1], borderMode=cv2.BORDER_REPLICATE)
+    delta = (current.astype(float) - adjusted)[background]
+    exposure = np.median(delta)
+    change = (np.abs(delta - exposure) > 42).mean()
+    residual = np.linalg.norm(flow - camera, axis=2)
+    motion = np.percentile(residual[body > 0], 85) if body.any() else 0
+    return camera, exposure, change, motion
+
+
+class _Continuity:
+    """Per-shot state. Positions and flow use a 256 pixel long edge."""
+
+    def __init__(self, fps):
+        self.fps = fps
+        self.gray = None
+        self.joints = {}
+        self.velocity = {}
+        self.camera = None
+        self.exposure = 0
+        self.slide = defaultdict(float)
+        self.face = None
+
+    def observe(self, rgb, points, face, issues):
+        h, w = rgb.shape[:2]
+        ratio = 256 / max(h, w)
+        gray = cv2.cvtColor(cv2.resize(rgb, (max(1, round(w*ratio)), max(1, round(h*ratio))),
+                                       interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
+        joints = _visible(points, gray.shape)
+        if self.gray is None:
+            self.gray, self.joints, self.face = gray, joints, face
+            return False
+        camera, exposure, change, motion = _flow(self.gray, gray, self.joints)
+        if abs(exposure) > 28:
+            issues.add("lighting_jump")
+        if exposure * self.exposure < -12**2:
+            issues.add("flicker")
+        if change > .3:
+            issues.add("background_discontinuity")
+        if self.camera is not None and np.linalg.norm(camera - self.camera) > 6:
+            issues.add("camera_jerk")
+        if face is not None and self.face is not None and np.linalg.norm(face - self.face) > .65:
+            issues.add("facial_landmark_jump")
+
+        velocity = {key: joints[key] - self.joints[key] - camera for key in joints.keys() & self.joints.keys()}
+        speeds = [np.linalg.norm(v) for key, v in velocity.items()
+                  if key.endswith(("_shoulder", "_elbow", "_hip", "_wrist", "_knee", "_ankle"))]
+        if max(speeds, default=0) > max(44, 1000 / self.fps):
+            issues.add("skeleton_jump")
+        if any(np.linalg.norm(v - self.velocity[k]) > max(52, 1200 / self.fps)
+               for k, v in velocity.items() if k in self.velocity):
+            issues.add("trajectory_jump")
+
+        # Suspect sliding only during sustained, flat contact at the lowest visible plane.
+        floor = max((p[1] for p in joints.values()), default=0)
+        for side in ("left", "right"):
+            heel, toe = side + "_heel", side + "_foot_index"
+            if (heel in velocity and toe in velocity and min(joints[heel][1], joints[toe][1]) > floor - 6
+                    and max(abs(velocity[k][1]) for k in (heel, toe)) < 1.3
+                    and np.linalg.norm(velocity[heel] - velocity[toe]) < 1.8):
+                self.slide[side] += velocity[heel][0]
+                if abs(self.slide[side]) > 10:
+                    issues.add("foot_slide")
+            else:
+                self.slide[side] = 0
+        self.gray, self.joints, self.face = gray, joints, face
+        self.velocity, self.camera, self.exposure = velocity, camera, exposure
+        return bool(len(speeds) >= 4 and np.percentile(speeds, 75) * self.fps > 16 and motion * self.fps > 9)
+
+
+def _runs(indices):
+    start = end = None
+    for i in sorted(indices):
+        if start is None:
+            start = i
+        elif i != end:
+            yield start, end
+            start = i
+        end = i + 1
+    if start is not None:
+        yield start, end
+
+
+def inspect_video(path, *, cuts=(), expected_seconds=None, reference_rgb=None, min_active_fraction=0.,
+                  pose_sink: list | None = None):
+    """Inspect all presentation frames. Intervals are half-open in seconds."""
+    v = _probe(path)
+    if not 0 <= min_active_fraction <= 1:
+        raise ValueError("Motion threshold must be between zero and one.")
+    boundaries = sorted({0, v.frames, *(round(c * v.fps) for c in cuts)})
+    if boundaries[0] < 0 or boundaries[-1] > v.frames:
+        raise ValueError("Cut outside the source.")
+    failures = defaultdict(set)
+    activity = set()
+    checked = defaultdict(int)
+    reviewer = _face_reviewer(reference_rgb)
+    baseline = {}
+    with ExitStack() as stack:
+        for i, rgb in enumerate(_decode(path, v)):
+            if i in boundaries:
+                stack.close()
+                tracker = stack.enter_context(PoseTracker(v.fps, reference_rgb))
+                continuity = _Continuity(v.fps)
+                if i == 0 and reference_rgb is not None:
+                    baseline = _appearance(reference_rgb, tracker.reference_points)
+            result = tracker.inspect(rgb)
+            points = result["points"]
+            if pose_sink is not None:
+                pose_sink.append(points)
+            issues = set(result["issues"])
+            if not points:
+                issues.add("pose_missing")
+            features = _appearance(rgb, points)
+            for key, threshold in (("clothing", 44), ("face", 35)):
+                if key in features:
+                    checked[key] += 1
+                    if np.linalg.norm(features[key] - baseline.setdefault(key, features[key])) > threshold:
+                        issues.add(key + "_appearance_drift")
+            if reviewer:
+                score = reviewer._frame_score(Image.fromarray(rgb))
+                if score is not None:
+                    checked["face_model"] += 1
+                    if score < .76:
+                        issues.add("identity_drift")
+            if continuity.observe(rgb, points, features.get("landmarks"), issues):
+                activity.add(i)
+            for code in issues:
+                failures[code].add(i)
+    intervals = set(range(v.frames)).difference(boundaries)
+    fraction = len(activity) / max(1, len(intervals))
+    if fraction < min_active_fraction:
+        failures["insufficient_motion"] = intervals - activity or {0}
+    if expected_seconds is not None and abs(v.frames - expected_seconds * v.fps) > .501:
+        failures["duration_mismatch"].update(range(v.frames))
+    bad = set().union(*failures.values())
+    if len(boundaries) > 2:
+        spans = [(a, b) for a, b in zip(boundaries, boundaries[1:]) if not bad.isdisjoint(range(a, b))]
+    else:
+        spans = _runs(bad)
+
+    def span(a, b):
+        return dict(start=a / v.fps, end=b / v.fps, first_frame=a, end_frame=b)
+
+    return dict(passed=not failures, frames=v.frames, width=v.width, height=v.height, fps=v.fps,
+                active_fraction=fraction, appearance_frames=dict(checked),
+                issues=[dict(code=code, **span(a, b)) for code in sorted(failures) for a, b in _runs(failures[code])],
+                repairs=[span(a, b) for a, b in spans])
+
+
+def replace_segment(path, patch, start, end, output, *, cuts=(), reference_rgb=None, min_active_fraction=0.):
+    """Reinspect the whole candidate. Only retain strict improvements, never interpolate."""
+    output = Path(output)
+    if output.exists():
+        raise FileExistsError(output)
+    v, replacement = _probe(path), _probe(patch)
+    a, b = round(start * v.fps), round(end * v.fps)
+    if (not 0 <= a < b <= v.frames or b - a != replacement.frames
+            or (v.width, v.height) != (replacement.width, replacement.height)
+            or abs(v.fps - replacement.fps) > .001):
+        raise ValueError("The retake must match the exact frame count, frame rate and dimensions.")
+    opts = dict(cuts=tuple(cuts), reference_rgb=reference_rgb, min_active_fraction=min_active_fraction,
+                expected_seconds=v.frames / v.fps)
+    original = inspect_video(path, **opts)
+    parts = [(0, 0, a), (1, 0, b-a), (0, b, v.frames)]
+    filters, labels = [], []
+    for index, (source, first, last) in enumerate(parts):
+        if last > first:
+            label = f"[p{index}]"
+            filters.append(f"[{source}:v:0]trim=start_frame={first}:end_frame={last},setpts=PTS-STARTPTS{label}")
+            labels.append(label)
+    # Concat loses nominal FPS. Reassign timestamps by frame index after joining,
+    # preserving each original frame and the final sample's duration.
+    fps = Fraction(v.fps).limit_denominator(1_000_000)
+    filters.append("".join(labels) + f"concat=n={len(labels)}:v=1:a=0,settb={1/fps},setpts=N[v]")
+
+    def defects(report):
+        return {(issue["code"], i) for issue in report["issues"]
+                for i in range(issue["first_frame"], issue["end_frame"])}
+
+    with TemporaryDirectory(dir=output.parent) as tmp:
+        candidate = Path(tmp) / "candidate.mp4"
+        args = ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "2", *_input(path),
+                "-threads", "2", *_input(patch), "-filter_complex", ";".join(filters),
+                "-map", "[v]", "-map", "0:a:0?", "-map_metadata", "-1", "-c:a", "copy",
+                "-c:v", "libx264", "-threads", "2", "-crf", "14", "-pix_fmt", "yuv420p",
+                "-r", str(fps), "-fps_mode", "cfr", str(candidate)]
+        subprocess.run(args, capture_output=True, check=True, timeout=300)
+        report = inspect_video(candidate, **opts)
+        report["saved"] = report["frames"] == v.frames and defects(report) < defects(original)
+        if report["saved"]:
+            candidate.chmod(0o600)
+            os.link(candidate, output)
+        return report

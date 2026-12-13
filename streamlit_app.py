@@ -12,6 +12,7 @@ page = st.navigation({
         st.Page("pages/0_Write_a_Movie.py", title="Movie, Ad and Trailer Writer", default=True),
         st.Page("pages/0_TV_Series.py", title="TV Series"),
         st.Page("pages/0_Direct_Create.py", title="Direct Create"),
+        st.Page("pages/0_Dance_Studio.py", title="Dance Studio", url_path="dance"),
         st.Page("pages/0_Cast_Library.py", title="Cast Library"),
     ],
     "Plan and render": [

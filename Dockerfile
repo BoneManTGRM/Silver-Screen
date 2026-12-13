@@ -6,12 +6,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SILVER_SCREEN_RUNS_DIR=runs
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core \
+    && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core libgl1 libglib2.0-0 libportaudio2 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY requirements.txt pyproject.toml README.md ./
 COPY silver_screen ./silver_screen
+RUN python silver_screen/dance_models.py /opt/silver-hand-review && chmod 755 /opt/silver-hand-review
 RUN python -m pip install --upgrade pip \
     && python -m pip install -r requirements.txt \
     && python -m pip install --no-deps --no-build-isolation .

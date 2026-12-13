@@ -1,0 +1,251 @@
+"""A private, shot-based dance session. No submissions during planning or QC."""
+from __future__ import annotations
+
+from hashlib import sha256
+import io
+from pathlib import Path
+import secrets
+import subprocess
+from tempfile import TemporaryDirectory
+
+import numpy as np
+from PIL import Image, ImageOps
+
+from . import dance_motion as motion, dance_music as music, dance_performance as performance
+from .ai_video import image_to_data_url
+from .modal_renderer import ModalComfyUIClient, modal_configured, modal_function
+
+FPS = 24
+QUALITY = {"Preview": (432, 768), "Studio": (576, 1024), "Master": (720, 1280)}
+
+
+def plan(audio, duration, bpm, moves, expression, energy, style, difficulty, camera, location,
+         quality, chispa=True):
+    score = music.analyze_music(audio, duration, bpm)
+    shots = motion.choreography(duration, moves, score["beats"])
+    for shot in shots:
+        for key in ("start", "end"):
+            shot[key] = round(shot[key] * FPS) / FPS
+        shot["beats"] = [round(t - shot["start"], 3) for t in score["beats"]
+                         if shot["start"] <= t < shot["end"]]
+    cues = dict(duration=duration, expression=expression, energy=energy, shots=shots)
+    # Keep the transition through the smile in one continuous take.
+    takes = []
+    for shot in shots:
+        if (takes and shot["end"] - takes[-1]["start"] <= 5 and
+                (not shot["active"] or (shot["move"] == "Kick-through" and
+                                        takes[-1]["moves"] == ["Coffee grinder"]))):
+            takes[-1]["end"] = shot["end"]
+            takes[-1]["moves"].append(shot["move"])
+        else:
+            takes.append(dict(start=shot["start"], end=shot["end"], moves=[shot["move"]]))
+    identity = performance.chispa_prompt() if chispa else "Match the authorized adult performer and wardrobe."
+    for take in takes:
+        a, b = take["start"], take["end"]
+        take["motion"] = " ".join(
+            f'{s["start"]-a:.2f}s {s["move"]}. {s["direction"]}'
+            for s in shots if a <= s["start"] < b)
+        accents = [round(t-a, 2) for t in score["accents"] if a <= t < b]
+        take["prompt"] = (
+            f"{identity} {style}, {difficulty}, {energy:.0%} effort. {location}. {camera}. "
+            "Full body in portrait with margin for both shoes and hands. Soft side key, consistent "
+            "contact shadows, natural shutter blur, visible pores and fabric weave. "
+            f"Accent beats at {accents} seconds. {take['motion']} "
+            + performance.performance_prompt(a, b, **cues))
+    return dict(duration=duration, fps=FPS, size=QUALITY[quality], music=score, shots=shots,
+                takes=takes, performance=performance.performance_track(fps=FPS, **cues))
+
+
+def match_motion(source, output, start, source_fps, aspect):
+    """Compare projected bone directions independent of scale and limb lengths."""
+    errors = []
+    for index, pose in enumerate(output):
+        ref_index = round((start + index / FPS) * source_fps)
+        ref = source[min(ref_index, len(source)-1)]
+        angles = []
+        for side in ("left_", "right_"):
+            for a, b in (("hip", "knee"), ("knee", "ankle"), ("shoulder", "elbow"),
+                         ("elbow", "wrist"), ("hip", "shoulder")):
+                vectors = []
+                for points, ratio in ((pose, 9/16), (ref, aspect)):
+                    p, q = points.get(side+a), points.get(side+b)
+                    if p and q and min(p[3], q[3]) >= .5:
+                        delta = np.array([(p[0]-q[0])*ratio, p[1]-q[1]])
+                        if np.linalg.norm(delta) > .015:
+                            vectors.append(delta / np.linalg.norm(delta))
+                if len(vectors) == 2:
+                    angles.append(np.degrees(np.arccos(np.clip(vectors[0] @ vectors[1], -1, 1))))
+        if len(angles) >= 5:
+            errors.append(float(np.median(angles)))
+    return dict(coverage=len(errors)/max(1, len(output)),
+                degrees_p90=float(np.percentile(errors, 90)) if errors else 180.)
+
+
+def anchor_rgb(anchor):
+    if not anchor:
+        return None
+    with Image.open(io.BytesIO(anchor)) as image:
+        image.thumbnail((960, 960))
+        return np.array(ImageOps.exif_transpose(image).convert("RGB"))
+
+
+def inspect(data, seconds, cuts=(), anchor=None, minimum=0.):
+    from .dance_temporal import inspect_video
+    poses = []
+    rgb = anchor_rgb(anchor)
+    with TemporaryDirectory() as root:
+        path = Path(root, "take.mp4")
+        path.write_bytes(data)
+        report = inspect_video(path, cuts=cuts, expected_seconds=seconds,
+                               min_active_fraction=minimum, reference_rgb=rgb, pose_sink=poses)
+    return report, poses
+
+
+def check_take(data, sheet, index, anchor, driver):
+    take = sheet["takes"][index]
+    report, poses = inspect(data, take["end"] - take["start"], anchor=anchor)
+    ref, track = driver
+    match = match_motion(track, poses, take["start"], ref["fps"], ref["width"]/ref["height"])
+    report["motion_match"] = match
+    report["beat_alignment"] = beat_alignment(poses, report["fps"], 9/16, sheet["music"]["beats"],
+                                               take["start"], take["end"])
+    for shot in sheet["shots"]:
+        if shot["power"] and take["start"] <= shot["start"] < take["end"]:
+            if not motion.rotation_evidence(poses, 9/16):
+                report["issues"].append({"code": "rotation_unconfirmed"})
+    if match["coverage"] < .8 or match["degrees_p90"] > 45:
+        report["issues"].append({"code": "reference_motion_mismatch"})
+    if (abs(report["fps"] - FPS) > .001 or
+            (report["width"], report["height"]) != tuple(sheet["size"])):
+        report["issues"].append({"code": "native_format_mismatch"})
+    report["passed"] = not report["issues"]
+    return report
+
+
+def submit(sheet, index, anchor, video, driver, *, approved, reviewed):
+    report, _ = driver
+    if not (approved and reviewed and report["passed"] and anchor and video
+            and report["digest"] == sha256(video).hexdigest()):
+        raise ValueError("Approval and verified references are required.")
+    take = sheet["takes"][index]
+    image = image_to_data_url(io.BytesIO(anchor), max_bytes=1_000_000)
+    if not image:
+        raise ValueError("Could not prepare identity reference.")
+    with TemporaryDirectory() as root:
+        path = Path(root, "driver.mp4")
+        path.write_bytes(video)
+        clip = motion.trim_reference(path, take["start"], take["end"], FPS)
+    kwargs = dict(image=image, reference=clip, seed=secrets.randbits(48), fps=FPS, steps=10,
+                  video_size=tuple(sheet["size"]), duration=take["end"]-take["start"],
+                  motion_prompt=take["motion"])
+    if modal_configured():
+        _, function = modal_function("render_wan14", app_setting="SILVER_SCREEN_MODAL_APP")
+        return function.spawn("dance", take["prompt"], kwargs).object_id
+    return motion.DanceClient().create_prediction(take["prompt"], **kwargs)["id"]
+
+
+def fetch(job):
+    client = ModalComfyUIClient() if modal_configured() else motion.DanceClient()
+    prediction = client.get_prediction(job)
+    if prediction["status"] == "failed":
+        raise ValueError("Render failed.")
+    if prediction["status"] == "succeeded":
+        return client.read_output(prediction)
+
+
+def assemble(sheet, accepted, audio, anchor, full_hd):
+    """Join exact-frame accepted takes, then recheck the encoded delivery."""
+    with TemporaryDirectory() as root:
+        files = []
+        for i in range(len(sheet["takes"])):
+            data, qc = accepted[i]
+            if not qc["passed"]:
+                raise ValueError("Replace rejected footage before assembly.")
+            Path(root, f"{i}.mp4").write_bytes(data)
+            files.append(f"file '{i}.mp4'")
+        Path(root, "cuts.txt").write_text("\n".join(files))
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-xerror", "-f", "concat",
+                        "-safe", "1", "-i", "cuts.txt", "-map", "0:v:0", "-an", "-c:v", "copy",
+                        "joined.mp4"], cwd=root, check=True, timeout=90)
+        data, info = music.deliver_video(Path(root, "joined.mp4").read_bytes(), audio,
+                                         sheet["duration"], full_hd=full_hd)
+    cuts = [s["start"] for s in sheet["takes"][1:]]
+    report, _ = inspect(data, sheet["duration"], cuts, anchor, .85)
+    return data, info, report
+
+
+def slow_motion(data):
+    """Review all actual frames at quarter speed without interpolation."""
+    with TemporaryDirectory() as root:
+        Path(root, "input.mp4").write_bytes(data)
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-xerror", "-protocol_whitelist",
+                        "file", "-f", "mov", "-i", "input.mp4", "-map", "0:v:0", "-an",
+                        "-vf", "scale=432:-2,setpts=4*(PTS-STARTPTS)", "-fps_mode", "vfr",
+                        "-c:v", "libx264", "-threads", "2", "-pix_fmt", "yuv420p",
+                        "-movflags", "+faststart", "review.mp4"], cwd=root, check=True, timeout=120)
+        return Path(root, "review.mp4").read_bytes()
+
+
+def inspect_driver(data, sheet):
+    report, poses = inspect(data, sheet["duration"], minimum=.85)
+    report["digest"] = sha256(data).hexdigest()
+    report["beat_alignment"] = beat_alignment(poses, report["fps"], report["width"]/report["height"],
+                                               sheet["music"]["beats"], 0, sheet["duration"])
+    if report["fps"] < FPS - .05:
+        report["passed"] = False
+        report["issues"].append({"code": "reference_below_24_fps"})
+    for shot in sheet["shots"]:
+        if shot["power"]:
+            start, end = shot["start"], shot["end"]
+            section = poses[round(start*report["fps"]):round(end*report["fps"])]
+            if not motion.rotation_evidence(section, report["width"]/report["height"]):
+                report["issues"].append(dict(code="rotation_unconfirmed", start=start, end=end))
+                report["passed"] = False
+    return report, poses
+
+
+def beat_alignment(track, fps, aspect, beats, start, end):
+    """Diagnostic only. Estimate whether changes in joint velocity land on beats.
+
+    Subtract pelvic drift. A change of direction is often a hit, but a smooth
+    power move or a syncopation can be musical without matching this detector.
+    """
+    hits = []
+    previous, velocity = {}, {}
+    for i, frame in enumerate(track):
+        visible = {name: np.array([x*aspect, y]) for name, (x,y,_,v) in frame.items() if v >= .55}
+        if "left_hip" not in visible or "right_hip" not in visible:
+            previous, velocity = {}, {}
+            continue
+        pelvis = (visible["left_hip"] + visible["right_hip"]) / 2
+        joints = {name: point-pelvis for name, point in visible.items()
+                  if name.endswith(("_wrist", "_ankle", "_shoulder", "_knee"))}
+        speed = {k: (joints[k]-previous[k])*fps for k in previous.keys() & joints.keys()}
+        accel = [np.linalg.norm(speed[k]-velocity[k]) for k in speed.keys() & velocity.keys()]
+        if len(accel) >= 4:
+            hits.append((start + (i-1)/fps, float(np.percentile(accel, 75))))
+        previous, velocity = joints, speed
+    if not hits:
+        return []
+    threshold = max(.05, float(np.percentile([value for _,value in hits], 70)))
+    peaks = [t for i,(t,value) in enumerate(hits) if value >= threshold and
+             value == max(v for _,v in hits[max(0,i-2):i+3])]
+    results = []
+    for beat in beats:
+        if start <= beat < end:
+            near = min(peaks, key=lambda t: abs(t-beat), default=None)
+            delta = round(1000 * (near-beat)) if near is not None and abs(near-beat) <= .2 else None
+            results.append(dict(beat=beat, nearest_hit_ms=delta))
+    return results
+
+
+def repair(data, replacement, first, stop, fps, anchor=None):
+    """Replace a half-open interval and retain only a strictly better edit."""
+    from .dance_temporal import replace_segment
+    with TemporaryDirectory() as root:
+        original, patch, output = (Path(root, n + ".mp4") for n in ("original", "patch", "edit"))
+        original.write_bytes(data)
+        patch.write_bytes(replacement)
+        result = replace_segment(original, patch, first/fps, stop/fps, output,
+                                 reference_rgb=anchor_rgb(anchor), min_active_fraction=.85)
+        return (output.read_bytes() if result["saved"] else None), result
