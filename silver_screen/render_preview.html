@@ -25,6 +25,7 @@
   <img id="image" alt="Generated image" hidden>
   <nav aria-label="Render actions">
     <button id="check" type="button">Check status</button>
+    <button id="speed" type="button" aria-pressed="false" hidden>¼ speed</button>
     <a id="download" href="/renders/${render_id}/media?download=1" hidden>Download</a>
     <a class="inline-only" href="/renders/${render_id}" target="_blank" rel="noopener">Open render page</a>
     <a class="standalone-only" href="/Direct_Create?render=${render_id}">Back to Direct Create</a>
@@ -38,6 +39,13 @@
     const download = document.querySelector("#download");
     const clip = document.querySelector("#clip");
     const image = document.querySelector("#image");
+    const speed = document.querySelector("#speed");
+    speed.addEventListener("click", () => {
+      const slow = clip.playbackRate !== 0.25;
+      clip.playbackRate = slow ? 0.25 : 1;
+      speed.textContent = slow ? "Normal speed" : "¼ speed";
+      speed.setAttribute("aria-pressed", String(slow));
+    });
     let timer, checking = false, finished = false;
 
     async function refresh(manual = false) {
@@ -66,6 +74,10 @@
             (result.face_needs_review || result.body_needs_review) ? "Your clip is ready to review." : "Your clip is ready.";
           media.src = path + "/media";
           media.hidden = false;
+          speed.hidden = result.image;
+          if (result.render_stats?.model === "Wan-Dancer") {
+            status.textContent = "Dance test · Review the movement and likeness before use.";
+          }
           download.textContent = result.image ? "Download image" : "Download clip";
           download.hidden = false;
           warning.textContent = [result.warning, result.face_notice, result.body_notice].filter(Boolean).join(" ");

@@ -561,4 +561,14 @@ def _dance_take(prompt: str, settings: dict, *, music_driven=False) -> bytes:
     with _start_comfy_server():
         client = Client()
         data = _render_take(client, prompt, settings, verify_fps=None)
+    if music_driven:
+        # The model outputs silent native frames. Keep the audio that drove
+        # the dance in the archive without retiming or encoding video again.
+        try:
+            from silver_screen.dance_dancer import FPS, FRAMES
+            from silver_screen.dance_trials import audition
+            seconds = (settings["duration"] // 5) * FRAMES / FPS
+            return audition(data, settings["audio"], 0, seconds)
+        except Exception:
+            logging.warning("Could not attach music. Keeping the original silent take.")
     return data
