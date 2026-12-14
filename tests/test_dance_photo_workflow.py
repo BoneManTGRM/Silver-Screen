@@ -102,5 +102,8 @@ def test_selected_pair_routes_and_invalidates_authorization(tmp_path, monkeypatc
     assert not any(b.label == "Render this take" for b in app.button)
     click("Score the routine")
     assert app.session_state["dance_score"][0] != signature
+    assert not any(b.label == "Render this take" for b in app.button)
+    assert len(app.session_state["dance_work"]["jobs"]) == 4
+    click("Switch inputs and clear this workspace")
     assert not app.session_state["dance_work"]["jobs"]
     assert button("Render this take").disabled

@@ -20,7 +20,10 @@ from silver_screen.screenplay_writer import (
 
 st.title("Silver Screen")
 st.caption("Review a script and shot list before rendering a movie, advertisement, or trailer.")
-st.page_link("pages/0_TV_Series.py", label="Create a TV series")
+with st.container(horizontal=True, gap="small"):
+    st.page_link("pages/0_Studio_Desk.py", label="Studio desk", icon=":material/grid_view:")
+    st.page_link("pages/0_Dance_Studio.py", label="Dance Studio", icon=":material/music_note:")
+    st.page_link("pages/0_TV_Series.py", label="Create a TV series")
 
 draft = st.session_state.get("screenplay-draft")
 job = st.session_state.get("screenplay-writer-job")

@@ -130,3 +130,27 @@ def test_saved_face_review_round_trips_with_legacy_hand_only_clips(tmp_path):
     assert read_saved_reviews(volume, RENDER_ID) == {"hand_review": hand, "face_review": face}
     assert (tmp_path / f"{RENDER_ID}.mp4").read_bytes() == MP4
     volume.commit.assert_called_once()
+
+
+def test_player_reports_measured_timing_and_preserves_playback_on_probe_failure(monkeypatch):
+    from types import SimpleNamespace
+    from silver_screen import dance_temporal
+
+    data = MP4 + b"0"*256
+    seen = []
+
+    def probe(path):
+        assert path.read_bytes() == data
+        seen.append(path)
+        return SimpleNamespace(width=432, height=768, fps=30., frames=149)
+
+    monkeypatch.setattr(dance_temporal, "_probe", probe)
+    timing = render_preview._timing(data)
+    assert timing == dict(width=432, height=768, fps=30., frames=149)
+    assert len(seen) == 1 and not seen[0].exists()
+    monkeypatch.setattr(render_preview, "poll_modal_render",
+                        lambda *a, **kw: (dict(status="succeeded", timing=timing), data))
+    assert json.loads(render_preview._render_status(request()).body)["timing"] == timing
+    monkeypatch.setattr(dance_temporal, "_probe", Mock(side_effect=ValueError("variable cadence")))
+    assert render_preview._timing(data) == {}
+    assert render_preview._render_media(request()).body == data

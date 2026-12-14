@@ -97,7 +97,7 @@ def _decode(path, video):
 def _visible(points, shape):
     h, w = shape[:2]
     return {key: np.array([x * w, y * h]) for key, (x, y, _, confidence) in points.items()
-            if confidence >= .6 and 0 <= x < 1 and 0 <= y < 1}
+            if math.isfinite(confidence) and confidence >= .6 and 0 <= x < 1 and 0 <= y < 1}
 
 
 def _appearance(rgb, points):
@@ -136,6 +136,14 @@ def _rgb8(image):
             and image.shape[2] == 3 and image.dtype == np.uint8)
 
 
+class _SoloReviewer(FaceReviewer):
+    """Never select the best matching face from a group as the dancer."""
+
+    def _features(self, source, *, limit):
+        faces = super()._features(source, limit=2)
+        return faces if len(faces) == 1 else []
+
+
 def _face_reviewer(reference):
     # Reuse the private renderer's optional YuNet/SFace weights when installed.
     directory = MODEL_DIR if MODEL_DIR.is_dir() else Path.home() / ".cache/silver-screen/dance"
@@ -143,8 +151,36 @@ def _face_reviewer(reference):
         return None
     photo = BytesIO()
     Image.fromarray(reference).save(photo, "PNG")
-    reviewer = FaceReviewer(directory, photo.getvalue())
+    reviewer = _SoloReviewer(directory, photo.getvalue())
     return reviewer if reviewer.reference else None
+
+
+def _tracked_face(rgb, points):
+    """Restrict matching to the tracked head, including rotated poses.
+
+    Estimate front-facing opportunities independently of the face recognizer.
+    A visible nose alone can localize a profile for a comparison, but it
+    cannot establish that the performer should have been facing the camera.
+    """
+    p = _visible(points, rgb.shape)
+    nose = p.get("nose")
+    if nose is None:
+        return None, False
+    front = False
+    radius = 48
+    if "left_eye" in p and "right_eye" in p:
+        left, right = p["left_eye"], p["right_eye"]
+        axis = left - right
+        size = float(np.linalg.norm(axis))
+        if size >= 6:
+            delta = nose - .5*(left + right)
+            # Roll-invariant offsets in units of interocular distance.
+            along = abs(delta @ axis) / size**2
+            across = abs(delta @ np.array([-axis[1], axis[0]])) / size**2
+            front = bool(along <= .45 and .05 <= across <= 1.4)
+            radius = max(radius, math.ceil(2.5*size))
+    x, y = map(round, nose)
+    return rgb[max(0, y-radius):y+radius, max(0, x-radius):x+radius], front
 
 
 def _flow(previous, current, joints):
@@ -247,14 +283,62 @@ def _runs(indices):
         yield start, end
 
 
+def _identity_coverage(boundaries, fps, comparisons, front, failures, required):
+    """Separate unavailable evidence from a measured mismatch.
+
+    All thresholds are screening heuristics. Profile and inverted frames
+    need not match continuously. A long take still needs evidence over time,
+    and an apparently visible face may not disappear from review for long.
+    Never bridge a cut with a match from another shot.
+    """
+    segments = []
+    for a, b in zip(boundaries, boundaries[1:]):
+        frames = set(range(a, b))
+        missed = frames - comparisons
+        visible = frames & front
+        missed_front = visible & missed
+        longest = max((stop-first for first, stop in _runs(missed)), default=0)
+        # At least two actual comparisons per second, capped for low frame
+        # rates. Avoid demanding all frames in a short self-occlusion.
+        minimum = min(b-a, math.ceil(2*(b-a)/fps))
+        segments.append(dict(first_frame=a, end_frame=b, minimum_comparisons=minimum,
+                             compared_frames=b-a-len(missed), front_frames=len(visible),
+                             front_compared_frames=len(visible)-len(missed_front),
+                             longest_gap_seconds=round(longest/fps, 3)))
+        if not required:
+            continue
+        missing = set()
+        if b-a-len(missed) < minimum:
+            missing.update(missed)
+        # Allow turns. A blind interval covering most of a take, or three
+        # full seconds even in a long take, still needs review.
+        for first, stop in _runs(missed):
+            if stop-first >= max(1.5*fps, min(3*fps, .6*(b-a))):
+                missing.update(range(first, stop))
+        # Require coverage of at least half the front-facing opportunities
+        # and localize continuous half-second dropouts even on a long take.
+        if len(visible) >= .25*fps and 2*len(missed_front) > len(visible):
+            missing.update(missed_front)
+        for first, stop in _runs(missed_front):
+            if stop-first >= .5*fps:
+                missing.update(range(first, stop))
+        if missing:
+            failures["identity_unverified"].update(missing)
+    return dict(required=required, by_segment=segments,
+                front_frames=len(front), front_compared_frames=len(front & comparisons),
+                front_unverified_frames=len(front - comparisons),
+                front_coverage=len(front & comparisons)/len(front) if front else None,
+                longest_gap_seconds=max(s["longest_gap_seconds"] for s in segments))
+
+
 def inspect_video(path, *, cuts=(), expected_seconds=None, reference_rgb=None, min_active_fraction=0.,
                   pose_sink: list | None = None, require_identity=False, closing_face=False,
                   segment_references=None):
     """Inspect all presentation frames. Intervals are half-open in seconds.
 
-    Require a visible face comparison per cut when require_identity is set.
-    closing_face independently requires a match in the last half-second of
-    the final shot. Neither option substitutes appearance color for a match.
+    Require sustained comparison coverage per cut when require_identity is set.
+    closing_face independently requires matches in at least a quarter of
+    the final half-second. Neither option substitutes color for a match.
     segment_references overrides the shared reference with one RGB8 photo
     per cut interval, in chronological order.
     """
@@ -287,6 +371,8 @@ def inspect_video(path, *, cuts=(), expected_seconds=None, reference_rgb=None, m
     reviewer = None
     face_comparisons = set()
     face_matches = set()
+    front_frames = set()
+    oriented = set()
     baseline = {}
     with ExitStack() as stack:
         for i, rgb in enumerate(_decode(path, v)):
@@ -344,13 +430,21 @@ def inspect_video(path, *, cuts=(), expected_seconds=None, reference_rgb=None, m
                     checked[key] += 1
                     if np.linalg.norm(features[key] - baseline.setdefault(key, features[key])) > threshold:
                         issues.add(key + "_appearance_drift")
-            if reviewer is not None:
+            crop, front = _tracked_face(rgb, points)
+            if "landmarks" in features:
+                oriented.add(i)
+            if front:
+                front_frames.add(i)
+            if reviewer is not None and crop is not None:
                 try:
-                    score = reviewer._frame_score(Image.fromarray(rgb))
-                except (cv2.error, OSError, ValueError, RuntimeError):
+                    score = reviewer._frame_score(Image.fromarray(crop))
+                    if score is not None and (isinstance(score, (bool, np.bool_)) or not math.isfinite(score)
+                                              or abs(score) > 1.00001):
+                        raise ValueError("Invalid similarity score.")
+                except (cv2.error, OSError, TypeError, ValueError, RuntimeError):
                     issues.add("identity_review_failed")
                     score = None
-                if score is not None and math.isfinite(score):
+                if score is not None:
                     face_comparisons.add(i)
                     checked["face_model"] += 1
                     if score < _SIMILARITY:
@@ -363,16 +457,22 @@ def inspect_video(path, *, cuts=(), expected_seconds=None, reference_rgb=None, m
                 failures["repeated_frames"].update(range(i-continuity.repeats+1, i+1))
             for code in issues:
                 failures[code].add(i)
-    compared_by_segment = []
-    for a, b in zip(boundaries, boundaries[1:]):
-        count = len(face_comparisons.intersection(range(a, b)))
-        compared_by_segment.append(count)
-        if require_identity and not count:
-            failures["identity_unverified"].update(range(a, b))
+    identity_coverage = _identity_coverage(boundaries, v.fps, face_comparisons,
+                                           front_frames, failures, require_identity)
+    compared_by_segment = [s["compared_frames"] for s in identity_coverage["by_segment"]]
     closing_start = max(boundaries[-2], v.frames - max(1, round(v.fps * .5)))
     closing = range(closing_start, v.frames)
     closing_matches = len(face_matches.intersection(closing))
-    if closing_face and not closing_matches:
+    closing_front = len(face_matches.intersection(closing, front_frames))
+    minimum = math.ceil(len(closing)/4) if closing_face else 0
+    # A side profile can resemble the reference without facing the camera.
+    # Use pose evidence when reliable, never claim to measure eye contact.
+    orientation_available = len(oriented.intersection(closing)) >= len(closing)/2
+    identity_coverage.update(closing_required_matches=minimum,
+                             closing_orientation_available=orientation_available,
+                             closing_front_matched_frames=closing_front,
+                             matched_ranges=[list(pair) for pair in _runs(face_matches)])
+    if closing_matches < minimum or (orientation_available and closing_front < minimum):
         failures["closing_face_unverified"].update(closing)
     identity = dict(reviewer_available=all(reviewers_available), reviewer_by_segment=reviewers_available,
                     compared_frames=len(face_comparisons), matched_frames=len(face_matches),
@@ -395,12 +495,13 @@ def inspect_video(path, *, cuts=(), expected_seconds=None, reference_rgb=None, m
 
     return dict(passed=not failures, frames=v.frames, width=v.width, height=v.height, fps=v.fps,
                 active_fraction=fraction, appearance_frames=dict(checked), anatomy_coverage=coverage,
-                identity_review=identity,
+                identity_review=identity, identity_coverage=identity_coverage,
                 issues=[dict(code=code, **span(a, b)) for code in sorted(failures) for a, b in _runs(failures[code])],
                 repairs=[span(a, b) for a, b in spans])
 
 
-def replace_segment(path, patch, start, end, output, *, cuts=(), reference_rgb=None, min_active_fraction=0.):
+def replace_segment(path, patch, start, end, output, *, cuts=(), reference_rgb=None, min_active_fraction=0.,
+                    require_identity=False, closing_face=False):
     """Reinspect the whole candidate. Only retain strict improvements, never interpolate."""
     output = Path(output)
     if output.exists():
@@ -412,6 +513,7 @@ def replace_segment(path, patch, start, end, output, *, cuts=(), reference_rgb=N
             or abs(v.fps - replacement.fps) > .001):
         raise ValueError("The retake must match the exact frame count, frame rate and dimensions.")
     opts = dict(cuts=tuple(cuts), reference_rgb=reference_rgb, min_active_fraction=min_active_fraction,
+                require_identity=require_identity, closing_face=closing_face,
                 expected_seconds=v.frames / v.fps)
     original = inspect_video(path, **opts)
     parts = [(0, 0, a), (1, 0, b-a), (0, b, v.frames)]
@@ -439,7 +541,13 @@ def replace_segment(path, patch, start, end, output, *, cuts=(), reference_rgb=N
                 "-r", str(fps), "-fps_mode", "cfr", str(candidate)]
         subprocess.run(args, capture_output=True, check=True, timeout=300)
         report = inspect_video(candidate, **opts)
-        report["saved"] = report["frames"] == v.frames and defects(report) < defects(original)
+        before, after = defects(original), defects(report)
+        # A lost detection cannot turn a mismatched face into a repaired one.
+        # Check the actual affected frames, not the clip-wide match count.
+        restored = {i for code, i in before - after if code == "identity_drift"}
+        match_ranges = report.get("identity_coverage", {}).get("matched_ranges", ())
+        matches = {i for first, stop in match_ranges for i in range(first, stop)}
+        report["saved"] = report["frames"] == v.frames and after < before and restored <= matches
         if report["saved"]:
             candidate.chmod(0o600)
             os.link(candidate, output)

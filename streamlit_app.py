@@ -8,6 +8,7 @@ st.set_page_config(
 )
 
 page = st.navigation({
+    "Workspace": [st.Page("pages/0_Studio_Desk.py", title="Studio desk", url_path="desk")],
     "Create": [
         st.Page("pages/0_Write_a_Movie.py", title="Movie, Ad and Trailer Writer", default=True),
         st.Page("pages/0_TV_Series.py", title="TV Series"),

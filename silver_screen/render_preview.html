@@ -2,50 +2,170 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Silver Screen render</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>Silver Screen · Private player</title>
   <style>
-    :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
-    body { margin: 0; color: CanvasText; }
-    .standalone { margin: 20px auto; padding: 0 16px; max-width: 760px; }
-    .inline .standalone-only, .standalone .inline-only, [hidden] { display: none; }
-    p { margin: 0 0 10px; }
-    video, img { display: block; width: auto; max-width: 100%; max-height: 460px; border-radius: 8px; }
-    nav { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-top: 12px; }
-    a { color: LinkText; }
-    button { font: inherit; padding: 4px 10px; color: inherit; }
+    :root { color-scheme:dark; font:16px/1.45 system-ui,sans-serif; background:#0b1220;color:#f3f6fb }
+    * {box-sizing:border-box}
+    body {margin:0}
+    main {width:min(100%, 900px);margin:auto;padding:clamp(12px,3vw,24px);padding-bottom:max(18px,env(safe-area-inset-bottom))}
+    .inline main {padding:12px}
+    .inline .standalone-only,.standalone .inline-only,[hidden]{display:none!important}
+    header,footer,nav,.bar {display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+    header,.bar {justify-content:space-between}
+    header {margin-bottom:14px}
+    .mark {color:#f7c27d;letter-spacing:.18em;font-size:.75rem;font-weight:750}
+    .bar {font-variant-numeric:tabular-nums;font-size:.86rem;color:#cbd6e4}
+    .screen {background:#050910;border-radius:14px;overflow:hidden}
+    video,img {display:block;max-width:100%;margin:auto;max-height:min(65svh,810px)}
+    .inline video,.inline img {max-height:460px}
+    p {margin:0 0 8px}
+    #status {font-weight:550}
+    #warning {background:#432b22;border:1px solid #88563d;color:#ffdaae;border-radius:9px;padding:10px}
+    #checked {font-size:13px;color:#abbcd2}
+    #facts {padding:9px 0;color:#c4cfdf;font-size:13px}
+    #tools {background:#142132;border-radius:14px;padding:12px;margin:4px 0 10px}
+    a,button {font:600 .88rem/1.2 system-ui;color:#f0f5fc;cursor:pointer;display:inline-flex;min-height:44px;
+              padding:9px 13px;align-items:center;justify-content:center;border:1px solid #3c4c63;
+              border-radius:10px;text-decoration:none;background:#1d2e45;touch-action:manipulation}
+    button:disabled {opacity:.46;cursor:default}
+    :focus-visible {outline:3px solid #f7c27d;outline-offset:2px}
+    #download,button[aria-pressed=true] {color:#132033;background:#f2bd79;border-color:#f2bd79}
+    .navlink {color:#c6d7ef;font-weight:500;border:0;background:none;padding:0 4px}
+    nav {padding-top:6px}
+    footer {margin-top:8px;border-top:1px solid #24374e;justify-content:space-between}
+    input {accent-color:#f2bd79;width:100%;margin:0;height:36px}
+    #clock {font-weight:700;color:#f7c27d}
+    #steps {display:flex;gap:6px}
+    #steps button {padding:6px;min-width:44px;font-size:1rem}
+    .controls {display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+    .controls button {flex:auto}
+    #loopReadout {display:block;color:#f0c687;margin-top:5px;font-size:.8rem}
+    #loopReadout:empty {display:none}
+    @media(min-width:760px){.standalone .screen video{max-height:61svh}}
   </style>
 </head>
 <body class="${mode}">
-  <h1 class="standalone-only">Silver Screen render</h1>
+<main>
+  <header class="standalone-only">
+    <span class="mark">SILVER SCREEN</span>
+    <a class="navlink" href="/dance?view=saved">Saved takes ↗</a>
+  </header>
   <p id="status" role="status">Checking the render…</p>
   <p id="warning" role="status" hidden></p>
   <p id="checked" hidden></p>
-  <video id="clip" controls playsinline preload="metadata" hidden></video>
-  <img id="image" alt="Generated image" hidden>
+  <div class="screen">
+    <video id="clip" controls playsinline preload="metadata" hidden></video>
+    <img id="image" alt="Generated image" hidden>
+  </div>
+  <div id="facts"></div>
+  <section id="tools" aria-label="Playback controls" hidden>
+    <div id="transport">
+      <div class="bar">
+        <output id="clock">0.000 s</output>
+        <div id="steps">
+          <button id="prev" type="button" aria-label="Previous frame">−1</button>
+          <button id="next" type="button" aria-label="Next frame">+1</button>
+        </div>
+      </div>
+      <input type="range" min="0" step="1" value="0" aria-label="Review frame" id="frame">
+    </div>
+    <div class="controls">
+      <button id="speed" type="button" aria-pressed="false">¼ speed</button>
+      <button id="half" type="button" aria-pressed="false">½ speed</button>
+      <button id="mark" type="button">Set loop start</button>
+      <button id="clear" type="button" hidden>Clear loop</button>
+    </div>
+    <output id="loopReadout" aria-live="polite"></output>
+  </section>
   <nav aria-label="Render actions">
     <button id="check" type="button">Check status</button>
-    <button id="speed" type="button" aria-pressed="false" hidden>¼ speed</button>
     <a id="download" href="/renders/${render_id}/media?download=1" hidden>Download</a>
     <a class="inline-only" href="/renders/${render_id}" target="_blank" rel="noopener">Open render page</a>
-    <a class="standalone-only" href="/Direct_Create?render=${render_id}">Back to Direct Create</a>
   </nav>
-  <script>
+  <footer class="standalone-only">
+    <a class="navlink" href="/dance">Dance Studio</a>
+    <a class="navlink" href="/Direct_Create?render=${render_id}">Direct Create</a>
+  </footer>
+</main>
+<script>
     const path = "/renders/${render_id}";
-    const status = document.querySelector("#status");
-    const warning = document.querySelector("#warning");
-    const checked = document.querySelector("#checked");
-    const check = document.querySelector("#check");
-    const download = document.querySelector("#download");
-    const clip = document.querySelector("#clip");
-    const image = document.querySelector("#image");
-    const speed = document.querySelector("#speed");
-    speed.addEventListener("click", () => {
-      const slow = clip.playbackRate !== 0.25;
-      clip.playbackRate = slow ? 0.25 : 1;
-      speed.textContent = slow ? "Normal speed" : "¼ speed";
-      speed.setAttribute("aria-pressed", String(slow));
+    const get = id => document.getElementById(id);
+    const status = get("status"), warning = get("warning"), checked = get("checked");
+    const check = get("check"), download = get("download"), clip = get("clip"), image = get("image");
+    const speed = get("speed"), half = get("half"), range = get("frame"), facts = get("facts");
+    const steps = get("steps"), tools = get("tools"), mark = get("mark"), clear = get("clear");
+    let timing, loopIn = null, loopOut = null, raf;
+    function rate(button, value) {
+      button.onclick = () => { clip.playbackRate = clip.playbackRate === value ? 1 : value; };
+    }
+    rate(speed,.25); rate(half,.5);
+    clip.addEventListener("ratechange", () => {
+      for (const [button,value,label] of [[speed,.25,"¼ speed"],[half,.5,"½ speed"]]) {
+        const active = clip.playbackRate === value;
+        button.textContent = active ? "Normal speed" : label;
+        button.setAttribute("aria-pressed", String(active));
+      }
     });
+    function frame() {
+      return timing ? Math.min(timing.frames-1, Math.max(0,Math.floor(clip.currentTime*timing.fps+.0001))) : 0;
+    }
+    function draw() {
+      if (!timing) return;
+      const i = frame();
+      range.value = i;
+      get("clock").textContent = (i/timing.fps).toFixed(3) + " s  ·  " + (i+1) + " / " + timing.frames;
+      get("prev").disabled = i === 0;
+      get("next").disabled = i === timing.frames-1;
+    }
+    function seek(i) {
+      if (!timing || !Number.isFinite(clip.duration)) return;
+      clip.pause();
+      const target = Math.max(0,Math.min(i,timing.frames-1));
+      // Seek just inside the requested picture, never synthesize a frame.
+      clip.currentTime = (target+.05) / timing.fps;
+      draw();
+    }
+    get("prev").onclick = () => seek(frame()-1);
+    get("next").onclick = () => seek(frame()+1);
+    range.oninput = () => seek(Number(range.value));
+    for (const event of ["loadedmetadata","timeupdate","seeked"]) clip.addEventListener(event,draw);
+    function clearLoop(){
+      loopIn = loopOut = null; mark.textContent = "Set loop start";
+      clear.hidden = true; mark.hidden = false;
+      get("loopReadout").textContent = "";
+    }
+    clear.onclick = clearLoop;
+    mark.onclick = () => {
+      if (!Number.isFinite(clip.duration)) return;
+      const pos = timing ? frame()/timing.fps : clip.currentTime;
+      if (loopIn === null) {
+        loopIn = pos; clear.hidden = false; mark.textContent = "Set loop end";
+        get("loopReadout").textContent = "From " + pos.toFixed(3) + " s. Move to a later frame.";
+      } else {
+        const stop = Math.min(clip.duration,pos+(timing ? 1/timing.fps : 0));
+        if (stop - loopIn < .12) {
+          get("loopReadout").textContent = "Choose an end at least 0.12 s after the start."; return;
+        }
+        loopOut = stop; mark.hidden = true;
+        get("loopReadout").textContent = "Loop " + loopIn.toFixed(3) + "–" + stop.toFixed(3) + " s";
+        clip.currentTime = loopIn;
+        clip.play().catch(() => {});
+      }
+    };
+    function tick() {
+      if (clip.paused) return;
+      if (loopOut !== null && !clip.seeking && (clip.currentTime >= loopOut || clip.currentTime < loopIn-.02)) {
+        clip.currentTime = loopIn;
+      }
+      draw(); raf = requestAnimationFrame(tick);
+    }
+    clip.onplay = () => {cancelAnimationFrame(raf); tick();};
+    clip.onpause = () => {cancelAnimationFrame(raf); draw();};
+    clip.onended = () => {
+      if (loopOut !== null) {clip.currentTime = loopIn; clip.play().catch(() => {});}
+    };
     let timer, checking = false, finished = false;
 
     async function refresh(manual = false) {
@@ -60,8 +180,9 @@
         const response = await fetch(path + "/status" + (manual ? "?refresh=1" : ""), {
           cache: "no-store", credentials: "same-origin", signal: controller.signal
         });
-        if (response.status === 401) {
-          status.textContent = "Reopen the render page to sign back into Silver Screen.";
+        if (response.status === 401 || response.status === 403) {
+          finished = true;
+          status.textContent = "Reopen your private access card in this browser.";
           return;
         }
         if (!response.ok && response.status !== 404) throw new Error("Status request could not complete");
@@ -72,11 +193,21 @@
           const media = result.image ? image : clip;
           status.textContent = result.image ? "Your image is ready." :
             (result.face_needs_review || result.body_needs_review) ? "Your clip is ready to review." : "Your clip is ready.";
+          timing = result.timing || null;
           media.src = path + "/media";
           media.hidden = false;
-          speed.hidden = result.image;
+          tools.hidden = result.image;
+          steps.hidden = !timing;
+          document.querySelector("#transport").hidden = !timing;
+          if (!result.image && timing) {
+            facts.textContent = timing.width + " × " + timing.height + "   /   " +
+              Number(timing.fps.toFixed(3)) + " fps   /   " + timing.frames + " frames";
+            range.max = timing.frames - 1;
+          } else {
+            facts.textContent = "";
+          }
           if (result.render_stats?.model === "Wan-Dancer") {
-            status.textContent = "Dance test · Review the movement and likeness before use.";
+            status.textContent = "Wan-Dancer test · Check movement and likeness before use.";
           }
           download.textContent = result.image ? "Download image" : "Download clip";
           download.hidden = false;
@@ -104,6 +235,7 @@
       }
     }
     function reportMediaError() {
+      tools.hidden = true;
       warning.textContent = "The preview couldn’t load. Use Download or try the preview again.";
       warning.hidden = false;
       finished = false;

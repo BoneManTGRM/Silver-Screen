@@ -5,7 +5,7 @@ import os
 
 import streamlit as st
 
-from . import dance_studio as studio, dance_trials as trials
+from . import dance_studio as studio, dance_trials as trials, dance_session
 
 
 def photo_ready(sheet, anchor):
@@ -92,6 +92,8 @@ def trial_job(state, model, sheet, start, seed, anchor, audio, reviewed, *,
     jobs = state["jobs"]
     ready = studio.modal_configured() or (model != trials.BASELINE and os.getenv("SILVER_SCREEN_COMFYUI_URL"))
     if model in jobs:
+        if state.get("receipt", {}).get(model) is False:
+            st.warning("Couldn’t confirm the archive receipt. Keep this ID and check the same job.")
         st.caption("Save the ID before leaving this page.")
         st.code(jobs[model])
         if st.button("Check job"):
@@ -113,11 +115,13 @@ def trial_job(state, model, sheet, start, seed, anchor, audio, reviewed, *,
         pay = st.checkbox("I authorize one billable job on my worker and transfer of the selected inputs.",
                           key="authorize"+key+str(state["attempt"]))
         if st.button("Generate one clip", type="primary", disabled=not (reviewed and pay and usable)):
+            # Consume a checked authorization even when the service response is lost.
+            state["attempt"] += 1
             jobs[model] = trials.submit_trial(model, sheet, start, seed, anchor, audio,
                 approved=pay, reviewed=reviewed, duration=duration, video=video, driver=driver,
                 freestyle=freestyle)
             state["origin"]["pending_"+model] = "Submitted from this trial"
-            state["attempt"] += 1
+            state.setdefault("receipt", {})[model] = dance_session.receipt(jobs[model], duration)
             st.rerun()
         job = st.text_input("Resume job by ID", key="recover"+key, max_chars=100)
         if job and st.button("Resume without generating"):
@@ -143,6 +147,8 @@ def trial_job(state, model, sheet, start, seed, anchor, audio, reviewed, *,
 
 def workspace(key):
     if st.session_state.get("model_trial", {}).get("key") != key:
+        from .dance_controls import confirm_switch
+        confirm_switch(st.session_state.get("model_trial", {}), key)
         st.session_state["model_trial"] = dict(key=key, jobs={}, clips={}, origin={}, stats={}, attempt=0)
     return st.session_state["model_trial"]
 
@@ -224,7 +230,7 @@ def freestyle(signature, sheet, audio, anchor, review, show_report):
     if case.get("qc", (None,))[0] != token:
         case["qc"] = token, trials.check_freestyle(data, sheet, duration, anchor)
     report = case["qc"][1]
-    show_report(report)
+    show_report(report, key="freestyle")
     watched = review(data, token, "freestyle")
     hd = st.checkbox("Upscale delivery to 1080 × 1920", value=True)
     if st.button("Mix soundtrack and inspect master", disabled=not (watched and rights and report["passed"])):
@@ -235,12 +241,12 @@ def freestyle(signature, sheet, audio, anchor, review, show_report):
     if case.get("master", ())[:2] == (token, hd):
         _, _, movie, meta, final = case["master"]
         st.json(meta)
-        show_report(final)
+        show_report(final, key="freestyle_master")
         if review(movie, token+"mix"+str(hd), "mix") and rights and final["passed"]:
             st.download_button("Download freestyle", movie, "freestyle.mp4", "video/mp4")
 
 
-def captions(anchor, review, show_report):
+def captions(anchor, review, show_report, *, require_identity=False):
     from . import dance_captions as cc
     st.subheader("Caption a vertical master")
     tools = cc.capabilities()
@@ -274,12 +280,14 @@ def captions(anchor, review, show_report):
     for fmt, content in files.items():
         st.download_button("Save "+fmt.upper(), content, "captions."+fmt)
     key = token + sha256(files["srt"]+(anchor or b"")).hexdigest()
-    if st.button("Burn captions and inspect", disabled=not tools["burn_in"]):
+    if require_identity and not anchor:
+        st.info("Select an identity photo to check the captioned video.")
+    if st.button("Burn captions and inspect", disabled=not tools["burn_in"] or (require_identity and not anchor)):
         movie = cc.burn_in(data, edited)
-        report, _ = studio.inspect(movie, None, anchor=anchor, minimum=.85)
+        report, _ = studio.inspect(movie, None, anchor=anchor, minimum=.85, require_identity=require_identity)
         st.session_state["caption_master"] = key, movie, report
     if st.session_state.get("caption_master", (None,))[0] == key:
         _, movie, report = st.session_state["caption_master"]
-        show_report(report)
+        show_report(report, key="caption")
         if review(movie, key, "caption") and report["passed"]:
             st.download_button("Save captioned performance", movie, "captioned.mp4", "video/mp4")

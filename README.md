@@ -6,6 +6,8 @@ Silver-Screen turns a story brief into a deterministic screenplay package and a 
 
 Founder: **Cody Ryan Jenkins** ([BoneManTGRM](https://github.com/BoneManTGRM), [@Reparodynamics](https://x.com/Reparodynamics))
 
+[Studio desk and Dance Studio](docs/STUDIO_DESK.md) covers phone recordings, saved renders, take-by-take direction, inspection and repair.
+
 ## What is operational
 
 - Validated, normalized production briefs with deterministic seeds.

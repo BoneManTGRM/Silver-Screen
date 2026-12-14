@@ -6,13 +6,14 @@ from hashlib import sha256
 import streamlit as st
 
 from silver_screen import chispa, dance_studio as studio, dance_tools as tools
+from silver_screen import dance_session as session, dance_controls as controls
 from silver_screen.dance_identity import pair_signature, photo_for_take, validated_photo
 from silver_screen.dance_stage import CAMERAS, ENVIRONMENTS
 from silver_screen.dance_motion import MOVES
 from silver_screen.dance_performance import COMBINATIONS, EXPRESSIONS
 
 
-def show_report(report):
+def show_report(report, *, key="driver"):
     st.caption(f'{report["frames"]} frames inspected · {report["active_fraction"]:.0%} estimated activity')
     for cue in report.get("footwork", []):
         st.caption(f'{cue["move"]} · {cue["supported_frames"]} of {cue["frames"]} frames '
@@ -40,8 +41,8 @@ def show_report(report):
     else:
         codes = sorted({i["code"] for i in report["issues"]})
         st.error("Rejected · " + ", ".join(codes))
-    with st.expander("Frame ranges and measurements"):
-        st.json(report)
+    from silver_screen.dance_review import render_report
+    render_report(report, key=key)
 
 
 def review(data, key, slot):
@@ -100,6 +101,10 @@ def identity(mode):
         options = [PRIVATE_PAIR, UPLOAD_PAIR, *options]
     elif mode == "Six-step test":
         options = ["Footwork", "Session upload"]
+    # Use the standing reference for archived performances unless the owner
+    # selects another pose. Always show which photo is used for inspection.
+    if mode in ("Saved takes", "Inspect and repair", "Freestyle", "Captions", "Compare"):
+        options = ["Call-out", *(name for name in options if name != "Call-out")]
     pose = st.selectbox("Private identity anchor", options)
     if pose in (PRIVATE_PAIR, UPLOAD_PAIR):
         private = pose == PRIVATE_PAIR
@@ -162,7 +167,7 @@ def settings(default, anchor, mode, server_pose, floor):
     if mode == "Freestyle" and duration == 5 and moves is None:
         moves = ["Toprock", "Six-step"]
         st.caption("Five-second round · opening challenge into six-step.")
-    with st.expander("Performance and camera", expanded=True):
+    with st.expander("Performance and camera", expanded=False):
         difficulty = st.select_slider("Difficulty", ["Foundation", "Advanced", "Pro"], value="Pro")
         energy = st.slider("Energy", 10, 100, 90) / 100
         expression = st.selectbox("Facial expression", list(EXPRESSIONS))
@@ -196,16 +201,19 @@ def settings(default, anchor, mode, server_pose, floor):
         st.stop()
     _, sheet, audio = st.session_state["dance_score"]
     st.subheader(f'{sheet["music"]["bpm"]} BPM · {len(sheet["takes"])} takes')
+    previous = st.session_state.get("dance_work", {})
+    st.html(session.timeline(sheet, previous if previous.get("id", "").startswith(signature) else None))
     st.audio(audio, format=song.type if song else "audio/wav")
     if not custom:
         st.download_button("Save original stereo beat", audio, "break.wav", "audio/wav")
     if mode == "Create routine" and server_pose:
         tools.preview_chispa(signature, sheet, audio, server_pose, anchor, floor)
     tools.preview_stage(sheet, audio)
-    for s in sheet["shots"]:
-        with st.expander(f'{s["start"]:g}–{s["end"]:g} s   ·   {s["move"]}'):
-            st.write(s["direction"])
-            st.caption("Beat offsets in seconds · " + ", ".join(map(str, s["beats"])))
+    with st.expander("Move directions and beats"):
+        for shot in sheet["shots"]:
+            st.write(f'**{shot["start"]:g}–{shot["end"]:g} s · {shot["move"]}**')
+            st.write(shot["direction"])
+            st.caption("Beat offsets in seconds · " + ", ".join(map(str, shot["beats"])))
     st.download_button("Save timing and facial curves", json.dumps(sheet), "performance.json", "application/json")
     return signature, sheet, audio, anchor
 
@@ -229,47 +237,17 @@ def six_step_test(default, anchor):
     return signature, sheet, audio, anchor
 
 
-def test_window(video):
-    """Select from a longer phone recording and inspect only the exact motion input."""
-    source = sha256(video).hexdigest()
-    if st.session_state.get("dance_source", (None,))[0] != source:
-        try:
-            duration = studio.reference_duration(video)
-        except ValueError:
-            st.error("Use an MP4 or MOV from 3 seconds to 2 minutes, recorded at a constant "
-                     "frame rate of 24 fps or higher.")
-            st.stop()
-        st.session_state["dance_source"] = (source, duration)
-        st.session_state.pop("dance_window", None)
-    duration = st.session_state["dance_source"][1]
-    start = 0.
-    if duration > 3.01:
-        st.video(video, width=360)
-        start = st.slider("Start of six-step in seconds", 0., int((duration-3)*100)/100, 0.,
-                          step=.01, key="offset"+source)
-    st.caption(f"Selected {start:.2f}–{start+3:.2f} s · 72 frames at 24 fps. "
-               "If you approve a render, the worker receives this silent clip and your selected photo.")
-    key = (source, start)
-    if st.session_state.get("dance_window", (None,))[0] != key:
-        if not st.button("Check these three seconds", type="primary"):
-            st.stop()
-        try:
-            clip = studio.prepare_reference(video, start, start+3)
-        except ValueError:
-            st.error("Couldn’t read three full seconds. Try an earlier start or a longer clip.")
-            st.stop()
-        st.session_state["dance_window"] = (key, clip)
-    return st.session_state["dance_window"][1]
-
-
-def takes(state, sheet, anchor, video, approved_driver, auto, floor=None):
-    labels = [f'{i+1}  ·  {s["start"]:g}–{s["end"]:g} s  ·  {", ".join(dict.fromkeys(s["moves"]))}'
-              for i, s in enumerate(sheet["takes"])]
-    index = st.selectbox("Take to render or replace", range(len(labels)), format_func=labels.__getitem__)
+def takes(state, sheet, anchor, video, approved_driver, auto, floor=None, *, separate=None):
+    if separate:
+        index, part, driver, key = separate
+        local_index = 0
+    else:
+        index = controls.select_take(sheet)
+        part, driver = sheet, state["driver"]
+        key, local_index = state["id"] + str(index), index
     take = sheet["takes"][index]
     selected = photo_for_take(take, anchor, floor) if floor else anchor
     show_photo(selected, "Photo used for this take and its identity check")
-    key = state["id"] + str(index)
     jobs = state["jobs"]
     if index not in jobs:
         ready = studio.modal_configured() or os.getenv("SILVER_SCREEN_COMFYUI_URL")
@@ -279,9 +257,10 @@ def takes(state, sheet, anchor, video, approved_driver, auto, floor=None):
             pay = st.checkbox("I approve rendering charges and sending both references to my configured worker.",
                               key="pay"+key+str(state["attempt"]))
             if st.button("Render this take", disabled=not (pay and approved_driver and usable)):
-                jobs[index] = studio.submit(sheet, index, selected, video, state["driver"],
-                                            approved=pay, reviewed=approved_driver)
                 state["attempt"] += 1
+                jobs[index] = studio.submit(part, local_index, selected, video, driver,
+                                            approved=pay, reviewed=approved_driver)
+                state.setdefault("receipt", {})[index] = session.receipt(jobs[index], take["end"]-take["start"])
                 st.rerun()
         else:
             st.info("Motion renderer offline. You can inspect a matching external take.")
@@ -291,6 +270,10 @@ def takes(state, sheet, anchor, video, approved_driver, auto, floor=None):
             st.rerun()
     else:
         st.code(jobs[index])
+        if state.get("receipt", {}).get(index) is False:
+            st.warning("Keep the ID above. The archive could not confirm the receipt.")
+        if os.getenv("SILVER_SCREEN_HTTP_RENDER_PREVIEW") == "1" and session.MODAL_RENDER_ID.fullmatch(jobs[index]):
+            st.markdown(f"[Open private player](/renders/{jobs[index]})")
         if st.button("Check render"):
             data = studio.fetch(jobs[index])
             if data:
@@ -312,16 +295,17 @@ def takes(state, sheet, anchor, video, approved_driver, auto, floor=None):
             state.pop("master", None)
         token = key + sha256(data).hexdigest()
         if token not in state["qc"] and (auto or st.button("Inspect take")):
-            state["qc"][token] = studio.check_take(data, sheet, index, selected, state["driver"])
+            state["qc"][token] = studio.check_take(data, part, local_index, selected, driver)
         if token in state["qc"]:
             report = state["qc"][token]
-            show_report(report)
+            show_report(report, key="candidate")
             seen = review(data, token, "candidate")
             if st.button("Accept this take", disabled=not (seen and report["passed"] and approved_driver)):
                 state["accepted"][index] = data, report
                 state.pop("master", None)
+                st.rerun()
     st.write("Accepted takes · " + (", ".join(str(i+1) for i in sorted(state["accepted"])) or "None"))
-    if len(state["accepted"]) == len(labels):
+    if len(state["accepted"]) == len(sheet["takes"]) and not jobs:
         hd = st.checkbox("Deliver at 1080 × 1920 with spatial upscale", True)
         if state.get("master_hd") != hd:
             state.pop("master", None)
@@ -331,30 +315,47 @@ def takes(state, sheet, anchor, video, approved_driver, auto, floor=None):
         if "master" in state:
             movie, metadata, qc = state["master"]
             st.json(metadata)
-            show_report(qc)
+            show_report(qc, key="master")
             if review(movie, key+"master"+sha256(movie).hexdigest(), "master") and qc["passed"]:
                 st.download_button("Save reviewed performance", movie, "performance.mp4", "video/mp4")
 
 
-def inspect_existing(anchor):
-    st.write("Check an existing constant-frame-rate clip. A replacement must match the original "
-             "frame rate, dimensions and selected frame count. The original audio stays in place.")
-    source = st.file_uploader("Existing performance", type=["mp4", "mov"], max_upload_size=120)
-    if not source:
+def inspect_existing(anchor, require_identity, *, library=False):
+    if not library:
+        st.write("Check a constant-rate clip. Replacements keep the original audio and must match "
+                 "the selected frame count, dimensions and frame rate.")
+        source = st.file_uploader("Existing performance", type=["mp4", "mov"], max_upload_size=120)
+        if not source:
+            return
+        original = source.getvalue()
+        media_id = sha256(original).hexdigest()
+        inspect_now = st.button("Inspect original footage", disabled=require_identity and not anchor)
+    else:
+        from silver_screen.dance_library import render_library, selected_take_id
+        original = render_library()
+        media_id = selected_take_id()
+        if not media_id:
+            st.session_state.pop("dance_archive_edit", None)
+            return
+        inspect_now = original is not None
+    if require_identity and not anchor:
+        st.info("Choose a readable identity photo to inspect this take.")
         return
-    original = source.getvalue()
-    uid = sha256(original + (anchor or b"")).hexdigest()
-    if st.button("Inspect original footage"):
-        report, _ = studio.inspect(original, None, anchor=anchor, minimum=.85)
-        st.session_state["dance_edit"] = (uid, original, report)
-    if st.session_state.get("dance_edit", (None,))[0] != uid:
+    uid = (media_id, require_identity, pair_signature(anchor, None))
+    cache = "dance_archive_edit" if library else "dance_edit"
+    if inspect_now:
+        with st.spinner("Inspecting the original footage frame by frame…"):
+            report, _ = studio.inspect(original, None, anchor=anchor, minimum=.85,
+                                       require_identity=require_identity)
+        st.session_state[cache] = (uid, original, report, False)
+    if st.session_state.get(cache, (None,))[0] != uid:
         return
-    _, movie, report = st.session_state["dance_edit"]
-    show_report(report)
-    key = sha256(movie).hexdigest()
+    _, movie, report, edited = st.session_state[cache]
+    show_report(report, key=cache)
+    key = sha256(movie + repr(uid).encode()).hexdigest()
     watched = review(movie, key, "edit")
     if report["passed"]:
-        if watched and movie != original:
+        if watched and edited:
             st.download_button("Save reviewed edit", movie, "reviewed-edit.mp4", "video/mp4")
         return
     spans = report["repairs"]
@@ -367,90 +368,135 @@ def inspect_existing(anchor):
     st.caption(f'{last-first+1} frames · {report["width"]} × {report["height"]} · {report["fps"]:g} fps')
     patch = st.file_uploader("Replacement footage", type=["mp4","mov"], key="patch"+key)
     if patch and st.button("Replace interval and inspect again"):
-        candidate, updated = studio.repair(movie, patch.getvalue(), first, last+1, report["fps"], anchor)
+        candidate, updated = studio.repair(movie, patch.getvalue(), first, last+1, report["fps"], anchor,
+                                           require_identity=require_identity)
         if candidate:
-            st.session_state["dance_edit"] = (uid, candidate, updated)
+            st.session_state[cache] = (uid, candidate, updated, True)
             st.rerun()
         else:
             st.warning("The edit did not reduce defects without introducing new ones. Previous footage kept.")
 
 
+def driver_review(video, driver, uid):
+    show_report(driver[0])
+    if not driver[0]["passed"]:
+        st.video(video, width=360)
+        st.caption("This selection failed inspection. No render was submitted.")
+        st.stop()
+    seen = review(video, uid, "driver")
+    rights = st.checkbox("I have rights to the inputs and verified the moves and musical timing.",
+                         key="rights"+uid)
+    return seen and rights
+
+
+def separate_takes(signature, sheet, audio, anchor, floor):
+    st.write("Choose one recording per take. You can use different sections of the same video. "
+             "Checked selections stay in this session while you switch takes.")
+    state = controls.work(signature+"-separate", audio)
+    index = controls.select_take(sheet)
+    part, video, driver, uid = controls.separate_reference(sheet, state, index)
+    approved = driver_review(video, driver, uid)
+    if not anchor:
+        st.info("Choose the character photos before rendering.")
+        return
+    takes(state, sheet, anchor, video, approved, True, floor, separate=(index, part, driver, uid))
+
+
 def main():
     st.html("""
-    <header style="background:#111a29;color:#fff6e1;padding:21px 24px;border-radius:14px;
-                   border-left:6px solid #f3b458;margin-bottom:4px">
-      <div style="letter-spacing:2px;font-size:11px;font-weight:700;color:#f3b458">SILVER SCREEN   /   BREAKING</div>
-      <h1 style="color:inherit;font-size:2rem;letter-spacing:-1px;padding:6px 0">Dance Studio</h1>
-      <div style="font-size:14px">Portrait 9:16 &nbsp; · &nbsp; Native motion &nbsp; · &nbsp; Frame review</div>
-    </header>""")
-    mode = st.radio("Workflow", ["Create routine", "Six-step test", "Freestyle", "Compare",
-                                 "Inspect and repair", "Captions"],
-                    horizontal=True)
-    st.caption({"Create routine": "Transfer an authorized performance with Wan-Animate-2.",
-                "Six-step test": "Check one floorwork move before attempting a full routine.",
-                "Freestyle": "Experimental · Wan-Dancer uses a still and music. It can miss specific steps.",
-                "Compare": "Measure three native renders against the same five seconds.",
-                "Inspect and repair": "Replace faulty frames with a matching take.",
-                "Captions": "Transcribe locally and finish your vertical video."}[mode])
+    <section style="background:linear-gradient(115deg,#101c30,#243953);color:#fff8ec;
+              padding:22px 24px;border-radius:16px;position:relative;overflow:hidden">
+      <svg aria-hidden="true" viewBox="0 0 136 120" style="position:absolute;right:0;top:0;height:100%;
+        max-width:36%;opacity:.72" fill="none" stroke="#eeb45e">
+        <g transform="rotate(-20 88 65)">
+          <circle cx="88" cy="65" r="56"/><circle cx="88" cy="65" r="48" stroke-dasharray="2 5"/>
+          <circle cx="88" cy="65" r="40"/><circle cx="88" cy="65" r="36"/>
+          <circle cx="88" cy="65" r="20" fill="#eeb45e"/><circle cx="88" cy="65" r="5" fill="#142132"/>
+          <path d="M88 9V30M88 100V121M32 65H53M123 65H144" stroke-width="3"/>
+        </g>
+      </svg>
+      <div style="position:relative;font:600 11px/1.4 system-ui;letter-spacing:2px;color:#f5c37b">SILVER SCREEN</div>
+      <h1 style="position:relative;color:inherit;font-size:clamp(1.6rem,5vw,2.3rem);
+                 letter-spacing:-1px;padding:6px 0">Dance Studio</h1>
+      <div style="position:relative;font-size:13px">Breaking &nbsp; / &nbsp; 9:16 portrait</div>
+    </section>""")
+    workflows = {
+        "Create routine": "Score the whole routine, then use one recording or a different reference for each take.",
+        "Six-step test": "Check one floorwork move before attempting a full routine.",
+        "Saved takes": "Reopen an existing clip, download it or check it frame by frame.",
+        "Inspect and repair": "Replace a faulty interval while keeping the original soundtrack.",
+        "Compare": "Measure three native renders against the same five seconds.",
+        "Freestyle": "Experimental · Wan-Dancer uses a still and music. It can miss specific steps.",
+        "Captions": "Transcribe locally and finish your vertical video.",
+    }
+    modes = list(workflows)
+    entry = {"saved":"Saved takes", "test":"Six-step test", "inspect":"Inspect and repair", "captions":"Captions"}.get(
+        st.query_params.get("view"), modes[0])
+    mode = st.radio("Workflow", modes, horizontal=True, index=modes.index(entry))
+    st.caption(workflows[mode])
     default, anchor, server_pose, floor = identity(mode)
     if mode != "Create routine" or not server_pose:
         st.session_state.pop("pose_storyboard", None)
-    if mode != "Six-step test":
-        st.session_state.pop("dance_window", None)
     if mode == "Captions":
-        return tools.captions(anchor, review, show_report)
-    if mode == "Inspect and repair":
-        return inspect_existing(anchor)
-    if mode == "Six-step test":
+        return tools.captions(anchor, review, show_report, require_identity=default)
+    if mode in ("Inspect and repair", "Saved takes"):
+        return inspect_existing(anchor, default, library=mode=="Saved takes")
+    six = mode == "Six-step test"
+    if six:
         signature, sheet, audio, anchor = six_step_test(default, anchor)
     else:
         signature, sheet, audio, anchor = settings(default, anchor, mode, server_pose, floor)
     if mode == "Freestyle":
         return tools.freestyle(signature, sheet, audio, anchor, review, show_report)
     st.subheader("Reference dance video")
-    if mode == "Six-step test":
-        st.write("One full-body performer · constant frame rate · 24 fps or higher · 3–120 seconds.")
+    if mode == "Create routine":
+        source_mode = st.radio("Motion source", ["Whole routine", "Separate takes", "Trim a longer recording"],
+                               horizontal=True)
+        if source_mode == "Separate takes":
+            return separate_takes(signature, sheet, audio, anchor, floor)
     else:
-        st.write("Use one full-body performer matching the score, including the final expression. "
-                 "Use constant-frame-rate MP4 or MOV at 24 fps or higher, trimmed to the routine duration.")
-    source = st.file_uploader("Reference dance video", type=["mp4", "mov"], max_upload_size=120)
-    auto = mode == "Six-step test" or st.toggle("Automatic quality inspection on import", True)
-    st.caption("Inspection is required before acceptance. Motion estimates cannot certify dance technique.")
+        source_mode = "Whole routine"
+    prepare = six or source_mode == "Trim a longer recording"
+    if not prepare and st.toggle("Prepare a phone recording or select a section", value=False):
+        prepare = True
+    if prepare:
+        st.write(f'Use at least {sheet["duration"]:g} seconds of full-body footage at 24 fps or higher. '
+                 "MP4 and MOV up to 2 minutes. Keep shoes, hands and the floor visible.")
+    else:
+        st.write("Use one full-body performer. Match the score, duration and final expression. "
+                 "Choose a constant-rate MP4 or MOV at 24 fps or higher.")
+    source = st.file_uploader("Reference dance video", type=["mp4","mov"], max_upload_size=120)
+    auto = prepare or st.toggle("Automatic quality inspection on import", True)
+    st.caption("Motion estimates cannot certify dance technique. Inspect the actual steps at both speeds.")
     if not source:
         return
     video = source.getvalue()
-    if mode == "Six-step test":
-        video = test_window(video)
-    uid = signature + sha256(video).hexdigest()
-    if st.session_state.get("dance_work", {}).get("id") != uid:
-        st.session_state["dance_work"] = dict(id=uid, jobs={}, candidates={}, accepted={}, qc={},
-                                              audio=audio, attempt=0)
-    state = st.session_state["dance_work"]
-    if "driver" not in state and (auto or st.button("Inspect reference")):
-        state["driver"] = studio.inspect_driver(video, sheet)
-        if mode == "Six-step test":
-            state["driver"][0]["prepared_window"] = True
-    if "driver" not in state:
-        return
-    report = state["driver"][0]
-    show_report(report)
-    if any(state["driver"][1]) and st.toggle("Rehearse tracked movement on stage"):
+    if prepare:
+        video = controls.window(video, sheet["duration"], six=six, scope=signature)
+    source_key = signature + sha256(video).hexdigest()
+    if st.session_state.get("dance_inspection", (None,))[0] != source_key:
+        if not auto and not st.button("Inspect reference"):
+            return
+        with st.spinner("Inspecting the reference frame by frame…"):
+            driver = studio.inspect_driver(video, sheet)
+        driver[0]["prepared_window"] = prepare
+        st.session_state["dance_inspection"] = source_key, driver
+    driver = st.session_state["dance_inspection"][1]
+    from silver_screen.dance_sync import render_sync
+    sheet, audio = render_sync(sheet, driver, video, audio, key=source_key)
+    uid = source_key + "_" + str(sheet["music"].get("offset_ms", 0))
+    state = controls.work(uid, audio)
+    state["driver"] = driver
+    if any(driver[1]) and st.toggle("Rehearse tracked movement on stage"):
         from silver_screen.dance_stage import rehearsal_html
         st.caption("Estimated depth and scale. Cyan is left, orange is right. "
-                   "Gaps mean the joint could not be tracked. The camera export excludes this track.")
-        st.components.v1.html(rehearsal_html(sheet, state["driver"], audio=audio), height=630, scrolling=True)
-    if not report["passed"]:
-        if mode == "Six-step test":
-            st.video(video, width=360)
-            st.caption("This selection failed inspection. No render was submitted.")
-        return
-    seen = review(video, uid, "driver")
-    approved = st.checkbox("I have rights to the inputs and verified the moves and musical timing.",
-                           key="rights"+uid)
+                   "Gaps mark missing joints. The camera export excludes this track.")
+        st.components.v1.html(rehearsal_html(sheet, driver, audio=audio), height=630, scrolling=True)
+    approved = driver_review(video, driver, uid)
     if anchor and mode == "Compare":
-        tools.compare(sheet, state, anchor, video, seen and approved, review)
+        tools.compare(sheet, state, anchor, video, approved, review)
     elif anchor:
-        takes(state, sheet, anchor, video, seen and approved, auto, floor)
+        takes(state, sheet, anchor, video, approved, auto, floor)
     else:
         st.info("A full-body identity reference is required for take inspection and rendering.")
 

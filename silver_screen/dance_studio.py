@@ -199,22 +199,14 @@ def check_take(data, sheet, index, anchor, driver):
 
 
 def reference_duration(video):
-    """Bound and probe the phone upload before allowing a three-second cut."""
-    from .dance_temporal import _probe
-    with TemporaryDirectory() as root:
-        path = Path(root, "source.mp4")
-        path.write_bytes(video)
-        info = _probe(path)
-    if info.fps < FPS - .05 or info.frames < round(3 * info.fps):
-        raise ValueError("Provide at least three seconds of footage at 24 fps or higher.")
-    return info.frames / info.fps
+    """Bound and probe a phone recording before any driver preparation."""
+    from .dance_intake import probe
+    return probe(video)["duration"]
 
 
 def prepare_reference(video, start, end):
-    with TemporaryDirectory() as root:
-        path = Path(root, "driver.mp4")
-        path.write_bytes(video)
-        return motion.trim_reference(path, start, end, FPS)
+    from .dance_intake import prepare
+    return prepare(video, start, end-start)
 
 
 def submit(sheet, index, anchor, video, driver, *, approved, reviewed):
@@ -230,12 +222,15 @@ def submit(sheet, index, anchor, video, driver, *, approved, reviewed):
         raise ValueError("Could not prepare identity reference.")
     # The short test already inspected the exact clipped, silent 9:16 driver.
     # Its digest is verified above. Avoid an extra generation of compression.
-    if (report.get("prepared_window") and take["start"] == 0 and take["end"] == 3
-            and report["fps"] == FPS and report["frames"] == 3*FPS
+    if (report.get("prepared_window") and take["start"] == 0
+            and report["fps"] == FPS and report["frames"] == round(take["end"]*FPS)
             and (report["width"], report["height"]) == (720, 1280)):
         clip = video
     else:
-        clip = prepare_reference(video, take["start"], take["end"])
+        with TemporaryDirectory() as root:
+            path = Path(root, "driver.mp4")
+            path.write_bytes(video)
+            clip = motion.trim_reference(path, take["start"], take["end"], FPS)
     kwargs = dict(image=image, reference=clip, seed=secrets.randbits(48), fps=FPS, steps=10,
                   video_size=tuple(sheet["size"]), duration=take["end"]-take["start"],
                   motion_prompt=take["motion"])
@@ -247,7 +242,8 @@ def submit(sheet, index, anchor, video, driver, *, approved, reviewed):
 
 def fetch(job, *, stats=None):
     client = ModalComfyUIClient() if modal_configured() else motion.DanceClient()
-    prediction = client.get_prediction(job)
+    prediction = (client.get_prediction(job, prefer_saved=True) if modal_configured()
+                  else client.get_prediction(job))
     if prediction["status"] == "failed":
         raise ValueError("Render failed.")
     if prediction["status"] == "succeeded":
@@ -297,7 +293,7 @@ def slow_motion(data):
 
 
 def inspect_driver(data, sheet):
-    report, poses = inspect(data, sheet["duration"], minimum=.85)
+    report, poses = inspect(data, sheet["duration"], minimum=sheet.get("minimum_activity", .85))
     check_footwork(report, poses, sheet)
     report["digest"] = sha256(data).hexdigest()
     report["beat_alignment"] = beat_alignment(poses, report["fps"], report["width"]/report["height"],
@@ -350,7 +346,7 @@ def beat_alignment(track, fps, aspect, beats, start, end):
     return results
 
 
-def repair(data, replacement, first, stop, fps, anchor=None):
+def repair(data, replacement, first, stop, fps, anchor=None, *, require_identity=False, closing_face=False):
     """Replace a half-open interval and retain only a strictly better edit."""
     from .dance_temporal import replace_segment
     with TemporaryDirectory() as root:
@@ -358,5 +354,6 @@ def repair(data, replacement, first, stop, fps, anchor=None):
         original.write_bytes(data)
         patch.write_bytes(replacement)
         result = replace_segment(original, patch, first/fps, stop/fps, output,
-                                 reference_rgb=anchor_rgb(anchor), min_active_fraction=.85)
+                                 reference_rgb=anchor_rgb(anchor), min_active_fraction=.85,
+                                 require_identity=require_identity, closing_face=closing_face)
         return (output.read_bytes() if result["saved"] else None), result

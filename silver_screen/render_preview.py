@@ -5,6 +5,7 @@ from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from string import Template
+from tempfile import TemporaryDirectory
 from threading import Lock
 from time import monotonic
 
@@ -38,6 +39,25 @@ def render_preview_html(render_id: str, *, standalone: bool = False) -> str:
     )
 
 
+def _timing(data: bytes) -> dict:
+    """Expose frame stepping only for measured constant-cadence video.
+
+    Run once on the existing bounded background lookup, never on each seek.
+    A missing FFprobe or an unsupported file must not break original playback.
+    """
+    if len(data) < 128 or data[4:8] != b"ftyp":
+        return {}
+    try:
+        from .dance_temporal import _probe
+        with TemporaryDirectory(prefix="screen-review-") as folder:
+            path = Path(folder, "review.mp4")
+            path.write_bytes(data)
+            clip = _probe(path)
+        return dict(frames=clip.frames, fps=clip.fps, width=clip.width, height=clip.height)
+    except Exception:
+        return {}
+
+
 def _retrieve_render(render_id: str) -> tuple[dict, bytes | None]:
     try:
         client = ModalComfyUIClient()
@@ -45,7 +65,7 @@ def _retrieve_render(render_id: str) -> tuple[dict, bytes | None]:
         if prediction["status"] == "succeeded":
             data = client.read_output(prediction)
             if data.startswith(b"\x89PNG\r\n\x1a\n") or data[4:8] == b"ftyp":
-                return prediction, data
+                return dict(prediction, timing=_timing(data)), data
             return {"status": "failed", "error": "Modal returned an unreadable media file."}, None
         return prediction, None
     except PredictionPending as exc:
@@ -124,6 +144,8 @@ def _render_status(request: Request) -> Response:
     }
     if data is not None:
         result["image"] = data.startswith(b"\x89PNG\r\n\x1a\n")
+        if prediction.get("timing"):
+            result["timing"] = prediction["timing"]
         if review := prediction.get("face_review"):
             result["face_notice"] = face_review_message(review)
             result["face_needs_review"] = review.get("status") in {"possible_drift", "inconclusive", "unavailable"}
