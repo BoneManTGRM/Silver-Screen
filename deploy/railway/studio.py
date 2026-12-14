@@ -9,6 +9,7 @@ from pathlib import Path
 from silver_screen import chispa
 from silver_screen.private_cast import unlock
 from silver_screen.render_preview import render_preview_routes
+from silver_screen.studio_access import StudioAccess, take_key
 
 
 # Keep the owner-only temporary directory alive for this server's lifetime.
@@ -41,4 +42,4 @@ else:
     if hasattr(PagesManager, "uses_pages_directory"):
         PagesManager.uses_pages_directory = False
 
-app = st.App("streamlit_app.py", routes=render_preview_routes)
+app = StudioAccess(st.App("streamlit_app.py", routes=render_preview_routes), take_key())

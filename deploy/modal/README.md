@@ -1,6 +1,6 @@
 # Private Silver Screen on Railway and Modal
 
-Railway runs the Streamlit studio and its film exporter. Authenticated Modal functions run ComfyUI with Wan 2.2 5B and 14B for clips and FLUX.2 Klein for image generation and editing. The GPU has no public HTTP endpoint and scales to zero. The private Railway studio uses Caddy HTTP Basic Auth over Railway HTTPS.
+Railway runs the Streamlit studio and its film exporter. Authenticated Modal functions run ComfyUI with Wan 2.2 5B and 14B for clips and FLUX.2 Klein for image generation and editing. The GPU has no public HTTP endpoint and scales to zero. The private Railway studio uses a passwordless owner link over HTTPS.
 
 ## Enable the GPU
 
@@ -10,8 +10,12 @@ Railway runs the Streamlit studio and its film exporter. Authenticated Modal fun
 
 ## Enable the private studio
 
-1. Deploy the repository branch from its root with `RAILWAY_DOCKERFILE_PATH=deploy/railway/Dockerfile`. Set the sealed Railway variable `SILVER_SCREEN_PASSWORD` to a private password of at least 12 characters. The username is `silver-screen`. The application hashes the password at startup. You can also supply a Caddy bcrypt hash as `SILVER_SCREEN_PASSWORD_HASH`.
-2. Configure the Railway health check to `/_stcore/health`. Add a Railway domain for testing, verify that the studio requires sign-in, and check that the logged-in Streamlit session stays connected.
+1. Deploy the repository branch from its root with `RAILWAY_DOCKERFILE_PATH=deploy/railway/Dockerfile`. Set the sealed Railway variable `SILVER_SCREEN_ACCESS_SECRET` to 64 cryptographically random hexadecimal characters. Set the health check to `/_stcore/health` and configure the Railway domain.
+2. In a private terminal with the same secret in the environment, run `python -m silver_screen.studio_access https://HOST`. Replace `HOST` with the Railway domain. The command reads the secret only from the environment and prints the private URL to standard output. Store the link only in the owner's private access card. Keep secrets and full launch URLs out of logs, source control and shared messages. Anyone with the link can open the studio.
+
+   On iPhone, tap the dashboard link in the access card to open the app in Safari. The link uses the form `https://HOST/open#<owner token>`. Keep the token in the URL fragment. The studio sets a private 90-day session cookie with `Secure`, `HttpOnly` and `SameSite=Lax`. Verify that a fresh browser without the link cannot access the studio or private media, then use the link and confirm the Streamlit session stays connected.
+
+   To sign out on one browser, use `POST /sign-out`. To revoke the owner link and existing sessions, replace `SILVER_SCREEN_ACCESS_SECRET`, redeploy Railway and regenerate the link for the private access card.
 3. Without a Railway volume, saved runs and cast uploads can disappear after a redeploy. For persistent use, mount a volume at `/app/runs` and ensure UID 10001 can write it. Verify the storage cost before adding the volume.
 4. In **Direct Create → Video clip → ComfyUI**, generate a five-second HD clip. For image-to-video, inspect **Starting frame and render size** before submitting. Verify that the download contains motion and plays on an iPhone. Then generate three more short clips and use **Export your custom film** for a 20-second cut. The GPU invocation timeout and single-container limit bound this test setup.
 5. Close the page before a render completes and reopen **Direct Create**. The page should restore the latest submitted render. Finished MP4 and PNG files are saved in the private `silver-screen-completed-clips` volume. Open a saved item to download it or confirm deletion. In **Direct Create → Image → ComfyUI**, check a text-only image and an uploaded-image edit.

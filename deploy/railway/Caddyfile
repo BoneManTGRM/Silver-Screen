@@ -4,13 +4,6 @@
 }
 
 :{$PORT:8080} {
-	@health {
-		method GET HEAD
-		path /_stcore/health
-	}
-	handle @health {
-		reverse_proxy 127.0.0.1:8501
-	}
 	@cross_origin_socket {
 		header Upgrade websocket
 		expression {http.request.header.Origin} != "https://" + {http.request.hostport}
@@ -18,21 +11,11 @@
 	handle @cross_origin_socket {
 		respond 403
 	}
-	@studio_session expression {cookie.silver_screen_session} == "{$SILVER_SCREEN_SESSION_KEY}"
-	handle @studio_session {
+	# StudioAccess wraps both HTTP and WebSocket requests on loopback.
+	handle {
 		reverse_proxy 127.0.0.1:8501 {
 			header_up -Authorization
-		}
-	}
-	handle {
-		route {
-			basic_auth {
-				silver-screen {$SILVER_SCREEN_PASSWORD_HASH}
-			}
-			header +Set-Cookie "silver_screen_session={$SILVER_SCREEN_SESSION_KEY}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=3600"
-			reverse_proxy 127.0.0.1:8501 {
-				header_up -Authorization
-			}
+			header_down -WWW-Authenticate
 		}
 	}
 }
