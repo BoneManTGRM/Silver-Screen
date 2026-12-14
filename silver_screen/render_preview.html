@@ -8,7 +8,8 @@
   <style>
     :root { color-scheme:dark; font:16px/1.45 system-ui,sans-serif; background:#0b1220;color:#f3f6fb }
     * {box-sizing:border-box}
-    body {margin:0}
+    body {margin:0;overflow-wrap:anywhere}
+    .standalone {padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left)}
     main {width:min(100%, 900px);margin:auto;padding:clamp(12px,3vw,24px);padding-bottom:max(18px,env(safe-area-inset-bottom))}
     .inline main {padding:12px}
     .inline .standalone-only,.standalone .inline-only,[hidden]{display:none!important}
@@ -22,6 +23,9 @@
     .inline video,.inline img {max-height:460px}
     p {margin:0 0 8px}
     #status {font-weight:550}
+    #decision {display:inline-block;font-size:.84rem;border-radius:6px;padding:5px 9px;background:#1b3853;color:#cbe6fe}
+    #decision.rejected {background:#56232a;color:#ffd0cf;font-weight:700}
+    main:has(#decision.rejected) #download {background:#1d2e45;color:#f0f5fc;border-color:#3c4c63}
     #warning {background:#432b22;border:1px solid #88563d;color:#ffdaae;border-radius:9px;padding:10px}
     #checked {font-size:13px;color:#abbcd2}
     #facts {padding:9px 0;color:#c4cfdf;font-size:13px}
@@ -50,8 +54,9 @@
 <main>
   <header class="standalone-only">
     <span class="mark">SILVER SCREEN</span>
-    <a class="navlink" href="/dance?view=saved">Saved takes ↗</a>
+    <a class="navlink" id="archive" href="/dance?view=saved&amp;take=${render_id}">Saved takes ↗</a>
   </header>
+  <p id="decision" hidden></p>
   <p id="status" role="status">Checking the render…</p>
   <p id="warning" role="status" hidden></p>
   <p id="checked" hidden></p>
@@ -92,7 +97,7 @@
 <script>
     const path = "/renders/${render_id}";
     const get = id => document.getElementById(id);
-    const status = get("status"), warning = get("warning"), checked = get("checked");
+    const status = get("status"), warning = get("warning"), checked = get("checked"), decision = get("decision");
     const check = get("check"), download = get("download"), clip = get("clip"), image = get("image");
     const speed = get("speed"), half = get("half"), range = get("frame"), facts = get("facts");
     const steps = get("steps"), tools = get("tools"), mark = get("mark"), clear = get("clear");
@@ -123,6 +128,7 @@
       if (!timing || !Number.isFinite(clip.duration)) return;
       clip.pause();
       const target = Math.max(0,Math.min(i,timing.frames-1));
+      if (loopOut !== null && (target/timing.fps < loopIn || target/timing.fps >= loopOut)) clearLoop();
       // Seek just inside the requested picture, never synthesize a frame.
       clip.currentTime = (target+.05) / timing.fps;
       draw();
@@ -141,6 +147,9 @@
       if (!Number.isFinite(clip.duration)) return;
       const pos = timing ? frame()/timing.fps : clip.currentTime;
       if (loopIn === null) {
+        if (clip.duration-pos < .12) {
+          get("loopReadout").textContent = "Move earlier in the clip to start a loop."; return;
+        }
         loopIn = pos; clear.hidden = false; mark.textContent = "Set loop end";
         get("loopReadout").textContent = "From " + pos.toFixed(3) + " s. Move to a later frame.";
       } else {
@@ -168,8 +177,21 @@
     };
     let timer, checking = false, finished = false;
 
+    function clearMedia() {
+      clearLoop();
+      clip.pause();
+      if (clip.hasAttribute("src")) { clip.removeAttribute("src"); clip.load(); }
+      image.removeAttribute("src");
+      clip.hidden = image.hidden = tools.hidden = download.hidden = true;
+      warning.hidden = decision.hidden = true;
+      facts.textContent = "";
+      timing = null;
+    }
+
     async function refresh(manual = false) {
-      if (checking || finished) return;
+      if (checking || (finished && !manual)) return;
+      let canRetry = false;
+      finished = false;
       clearTimeout(timer);
       checking = true;
       check.disabled = true;
@@ -181,7 +203,10 @@
           cache: "no-store", credentials: "same-origin", signal: controller.signal
         });
         if (response.status === 401 || response.status === 403) {
+          clearMedia();
           finished = true;
+          canRetry = true;
+          check.textContent = "Check access again";
           status.textContent = "Reopen your private access card in this browser.";
           return;
         }
@@ -191,10 +216,24 @@
         checked.hidden = false;
         if (result.status === "succeeded") {
           const media = result.image ? image : clip;
+          if (result.image) get("archive").href = "/dance?view=saved";
+          const needsReview = result.face_needs_review || result.body_needs_review || result.hand_needs_review;
+          const native = result.render_stats || {};
+          const issue = native.native_format === "mismatch" ? "Native format mismatch" :
+            native.native_format === "unverified" ? "Native format unverified" : "";
+          decision.hidden = result.image;
+          decision.classList.toggle("rejected", result.rejected === true);
+          decision.textContent = result.rejected ? "Rejected for production" :
+            issue || (needsReview ? "Continuity needs review" : "Original · Review before use");
           status.textContent = result.image ? "Your image is ready." :
-            (result.face_needs_review || result.body_needs_review) ? "Your clip is ready to review." : "Your clip is ready.";
+            result.rejected ? "Use this take only for review or repair." :
+            result.render_stats?.model === "Wan-Dancer" ? "Wan-Dancer test · Check movement and likeness." :
+            "Inspect movement, identity and timing at both speeds.";
           timing = result.timing || null;
-          media.src = path + "/media";
+          if (!media.hasAttribute("src") || media.error || manual) {
+            clearLoop();
+            media.src = path + "/media";
+          }
           media.hidden = false;
           tools.hidden = result.image;
           steps.hidden = !timing;
@@ -202,20 +241,28 @@
           if (!result.image && timing) {
             facts.textContent = timing.width + " × " + timing.height + "   /   " +
               Number(timing.fps.toFixed(3)) + " fps   /   " + timing.frames + " frames";
+            if (native.target_frames && native.target_fps)
+              facts.textContent += " · Target " + native.target_frames + " frames at " + native.target_fps + " fps";
             range.max = timing.frames - 1;
           } else {
             facts.textContent = "";
           }
-          if (result.render_stats?.model === "Wan-Dancer") {
-            status.textContent = "Wan-Dancer test · Check movement and likeness before use.";
-          }
-          download.textContent = result.image ? "Download image" : "Download clip";
+          download.textContent = result.image ? "Download image" :
+            result.rejected ? "Download rejected original" : "Download original";
           download.hidden = false;
-          warning.textContent = [result.warning, result.face_notice, result.body_notice].filter(Boolean).join(" ");
+          warning.textContent = [result.warning, issue && "Verify frame count, timing and dimensions before use.",
+            result.face_needs_review && result.face_notice,
+            result.body_needs_review && result.body_notice, result.hand_needs_review && result.hand_notice]
+              .filter(Boolean).join(" ");
           warning.hidden = !warning.textContent;
           finished = true;
-        } else if (["failed", "canceled", "missing"].includes(result.status)) {
-          status.textContent = result.error || "Modal did not finish this render.";
+        } else if (["failed", "canceled", "cancelled", "missing", "unavailable"].includes(result.status)) {
+          clearMedia();
+          status.textContent = result.error || "The worker did not finish this render.";
+          canRetry = result.status !== "missing";
+          warning.textContent = "Checking again only looks up this job. It won’t start another render.";
+          warning.hidden = !canRetry;
+          check.textContent = "Check same job again";
           finished = true;
         } else if (result.progress) {
           const {complete, total} = result.progress;
@@ -229,25 +276,36 @@
       } finally {
         clearTimeout(deadline);
         checking = false;
-        check.hidden = finished;
+        check.hidden = finished && !canRetry;
         check.disabled = false;
         if (!finished && !document.hidden) timer = setTimeout(refresh, 5000);
       }
     }
     function reportMediaError() {
+      if (clip.hidden && image.hidden) return;
       tools.hidden = true;
       warning.textContent = "The preview couldn’t load. Use Download or try the preview again.";
       warning.hidden = false;
-      finished = false;
+      finished = true;
       check.textContent = "Retry preview";
       check.hidden = false;
     }
     clip.addEventListener("error", reportMediaError);
     image.addEventListener("error", reportMediaError);
     check.addEventListener("click", () => refresh(true));
-    window.addEventListener("pageshow", () => refresh());
+    window.addEventListener("pageshow", event => {
+      if (event.persisted) finished = false;
+      refresh();
+    });
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) refresh();
+      if (document.hidden) {
+        clearTimeout(timer);
+        return;
+      }
+      // Reconcile decisions made in another tab without replacing the
+      // current media source, losing the playhead, or starting a new job.
+      if ((!clip.hidden && !clip.error) || !image.hidden) finished = false;
+      refresh();
     });
     refresh();
   </script>

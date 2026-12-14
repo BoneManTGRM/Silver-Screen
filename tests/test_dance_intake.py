@@ -130,3 +130,83 @@ def test_reject_invalid_ranges_before_accessing_upload(monkeypatch, start, durat
     monkeypatch.setattr(intake, "_run", lambda *args: pytest.fail("unexpected decode"))
     with pytest.raises(ValueError):
         intake.prepare(b"fixture", start, duration)
+
+
+@pytest.mark.parametrize("step,start", [(1001, .01), (1001, 1.043), (1000, 0), (1000, .42)])
+def test_nominal_24p_sampling_uses_one_recorded_picture_shown_in_each_slot(step, start):
+    # 23.976 drifts by 30 ms in 30 s. A typical 24p phone can also expose
+    # individual frames a fraction of a millisecond before a 24 Hz boundary.
+    pts = [n * step - (22 if step == 1000 and n % 3 == 1 else 0) for n in range(900)]
+    chosen = intake._samples(pts, Fraction(1, 24000), start, 720)
+    assert len(chosen) == len(set(chosen)) == 720
+    assert chosen == sorted(chosen)
+    for i, timestamp in enumerate(chosen):
+        slot = round(start * 24000) + 1000*i
+        assert timestamp < slot + 1000
+        assert pts[pts.index(timestamp)+1] > slot
+
+
+@ffmpeg
+@pytest.mark.parametrize("vfr", [False, True])
+def test_actual_24p_phone_recordings_keep_every_distinct_frame(tmp_path, vfr):
+    src, output = tmp_path / "phone.mov", tmp_path / "review.mp4"
+    rate = "24" if vfr else "24000/1001"
+    # A luma ramp gives every input picture an identifiable frame number.
+    filters = "geq=lum=24+8*N:cb=128:cr=128"
+    if vfr:
+        filters += ",settb=1/24000,setpts='1000*N-if(eq(mod(N,3),1),22,0)'"
+    _make("-f", "lavfi", "-i", f"nullsrc=size=90x160:r={rate}", "-frames:v", "24",
+          "-vf", filters, "-fps_mode", "passthrough", "-enc_time_base", "1:24000",
+          "-video_track_timescale", "24000", "-bsf:v", f"setts=duration={1000 if vfr else 1001}",
+          "-threads", "2", "-c:v", "libx264", "-bf", "0", src)
+    video = src.read_bytes()
+    info = intake.probe(video)
+    assert info["fps"] == pytest.approx(24 if vfr else 24000/1001)
+    assert info["variable_rate"] == vfr
+    output.write_bytes(intake.prepare(video, 0, 1))
+    assert intake.probe(output.read_bytes())["duration"] == 1
+    reader = cv2.VideoCapture(str(output))
+    try:
+        levels = [int(reader.read()[1][640, 360, 1]) for _ in range(24)]
+        assert all(a < b for a, b in zip(levels, levels[1:]))
+        assert not reader.read()[0]
+    finally:
+        reader.release()
+
+
+@ffmpeg
+@pytest.mark.parametrize("transfer", ["arib-std-b67", "smpte2084"])
+def test_tagged_hdr_phone_clip_maps_to_sdr_for_scanning_and_preparation(tmp_path, monkeypatch, transfer):
+    from contextlib import nullcontext
+    from silver_screen import dance_scout
+
+    capabilities = subprocess.check_output(["ffmpeg", "-hide_banner", "-filters"])
+    encoders = subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"])
+    if b"zscale" not in capabilities or b"tonemap" not in capabilities or b"libx265" not in encoders:
+        pytest.skip("HDR fixture needs FFmpeg with libx265, zscale and tonemap")
+    src, output = tmp_path / "hdr.mov", tmp_path / "sdr.mp4"
+    _make("-f", "lavfi", "-i", "testsrc2=size=160x96:r=30:d=3",
+          "-threads", "1", "-c:v", "libx265", "-preset", "ultrafast",
+          "-x265-params", "pools=1:frame-threads=1:log-level=error:"
+          f"colorprim=bt2020:transfer={transfer}:colormatrix=bt2020nc",
+          "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1",
+          "-color_primaries", "bt2020", "-color_trc", transfer, "-colorspace", "bt2020nc", src)
+    video = src.read_bytes()
+    assert intake.probe(video)["hdr_transfer"] == transfer
+    frames = []
+
+    def detect(rgb):
+        frames.append(rgb.shape)
+        return {}
+
+    monkeypatch.setattr(dance_scout, "_detector", lambda: nullcontext(detect))
+    assert dance_scout.scout(video) == []
+    assert frames == [(96, 160, 3)] * 18
+
+    output.write_bytes(intake.prepare(video, .25, .25))
+    stream = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+        "stream=nb_frames,color_transfer,color_space,color_primaries,pix_fmt", "-of", "json", output
+    ]))["streams"][0]
+    assert stream == dict(nb_frames="6", color_transfer="bt709", color_space="bt709",
+                          color_primaries="bt709", pix_fmt="yuv420p")

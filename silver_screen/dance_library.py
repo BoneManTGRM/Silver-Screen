@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 import streamlit as st
 
 from . import modal_clip_archive as archive
+from .dance_quarantine import rejected
 from .dance_trials import MODELS
 from .modal_renderer import modal_configured
 
@@ -29,6 +30,8 @@ class _Take:
     original: bytes
     picture: str
     worker: str
+    rejected: bool = False
+    native_format: str = ""
 
 
 def selected_take_id() -> str | None:
@@ -42,16 +45,16 @@ def _volume():
     return modal.Volume.from_name(archive.CLIPS_VOLUME)
 
 
-def _worker(volume, render_id: str) -> tuple[str, str]:
+def _worker(volume, render_id: str) -> tuple[str, str, str]:
     # Older archives can lack sidecars. Never render arbitrary provider text,
     # prompts, paths, or the unfiltered contents of the sidecar.
     try:
         stats = archive.read_saved_reviews(volume, render_id).get("render_stats", {})
     except Exception:
-        return "", ""
+        return "", "", ""
     model = stats.get("model")
     if model not in MODELS:
-        return "", ""
+        return "", "", ""
     parts = [model]
     seed = stats.get("seed")
     if type(seed) is int and 0 <= seed < 2**64:
@@ -62,7 +65,11 @@ def _worker(volume, render_id: str) -> tuple[str, str]:
     memory = stats.get("observed_peak_mib")
     if type(memory) is int and 0 < memory < 2**24:
         parts.append(f"{memory:,} MiB sampled peak")
-    return model, " · ".join(parts)
+    native = stats.get("native_format")
+    expected, fps = stats.get("target_frames"), stats.get("target_fps")
+    if type(expected) is int and 0 < expected <= 14400 and type(fps) is int and 0 < fps <= 120:
+        parts.append(f"Target {expected} frames at {fps} fps")
+    return model, " · ".join(parts), native if native in ("matched", "mismatch", "unverified") else ""
 
 
 def _recent() -> dict[str, str]:
@@ -110,7 +117,15 @@ def _open(render_id: str) -> _Take | None:
         return None
     if data[4:8] != b"ftyp":
         return None
-    return _Take(render_id, data, _picture(data), _worker(volume, render_id)[1])
+    flagged = rejected(data, render_id=render_id, volume=volume)
+    try:
+        picture = _picture(data)
+    except (OSError, ValueError, KeyError, ImportError, subprocess.SubprocessError):
+        # Failed timing verification should disable inspection, but preserve
+        # recovery of the original (for instance, older variable-rate files).
+        picture = ""
+    _, worker, native = _worker(volume, render_id)
+    return _Take(render_id, data, picture, worker, flagged, native)
 
 
 def _clear():
@@ -127,8 +142,13 @@ def render_library() -> bytes | None:
         st.session_state.pop(_INDEX, None)
         st.info("The private archive is unavailable here. Use Inspect and repair with a local MP4.")
         return None
-    mode = st.radio("Find a take", ["Recent clips", "Render ID"], horizontal=True,
-                    key="dance_library_mode", on_change=_clear)
+    # A player link preselects only a valid private ID. Never contact Modal
+    # just because someone opened the link or the phone restored a tab.
+    linked = st.query_params.get("take", "") if st.query_params.get("view") == "saved" else ""
+    if not archive.MODAL_RENDER_ID.fullmatch(linked):
+        linked = ""
+    mode = st.radio("Find a take", ["Recent clips", "Render ID"], index=1 if linked else 0,
+                    horizontal=True, key="dance_library_mode"+linked, on_change=_clear)
     if mode == "Recent clips":
         refresh = "Refresh recent clips" if _INDEX in st.session_state else "Load recent clips"
         if st.button(refresh, key="dance_library_refresh"):
@@ -141,17 +161,19 @@ def render_library() -> bytes | None:
             except Exception:
                 st.warning("Couldn’t list the archive. Try again or look up a render ID.")
         if _INDEX not in st.session_state:
+            _clear()
             return None
         options = st.session_state[_INDEX]
         if not options:
+            _clear()
             st.info("No recent videos found. Older clips can be opened by render ID.")
             return None
         st.caption("Up to 20 recent videos and submissions. Identified dance jobs appear first.")
         render_id = st.selectbox("Choose a clip", list(options), format_func=options.__getitem__,
                                  key="dance_library_choice", on_change=_clear)
     else:
-        render_id = st.text_input("Private render ID", placeholder="fc-…", max_chars=64,
-                                  key="dance_library_id", on_change=_clear).strip()
+        render_id = st.text_input("Private render ID", value=linked, placeholder="fc-…", max_chars=64,
+                                  key="dance_library_id"+linked, on_change=_clear).strip()
         if not archive.MODAL_RENDER_ID.fullmatch(render_id):
             _clear()
             if render_id:
@@ -160,31 +182,45 @@ def render_library() -> bytes | None:
 
     if selected_take_id() != render_id:
         _clear()
+    player = os.getenv("SILVER_SCREEN_HTTP_RENDER_PREVIEW") == "1"
     if st.button("Open saved clip", type="primary", key="dance_library_open"):
         _clear()
         try:
             with st.spinner("Reading the original MP4…"):
                 take = _open(render_id)
         except Exception:
-            st.warning("Couldn’t read or verify this MP4. Check the archive and try again.")
-            return None
-        if take is None:
-            st.info("No saved MP4 is available for this ID. If it’s still rendering, check back later.")
-            return None
-        st.session_state[_PREVIEW] = take
+            st.warning("Couldn’t read the archive. Check this ID again before starting another job.")
+        else:
+            if take is None:
+                st.info("No saved MP4 found. The job might still be running, have failed or have been removed.")
+            else:
+                st.session_state[_PREVIEW] = take
     take = st.session_state.get(_PREVIEW)
     if take is None:
+        if player:
+            st.markdown(f"[Check this job in the private player](/renders/{render_id})")
         return None
+    flagged = take.rejected or rejected(take.original)
+    if flagged:
+        st.error("Rejected for production. Keep this original for comparison or repair.")
+    if take.native_format == "mismatch":
+        st.warning("Native format mismatch. The rendered frames, timing or dimensions differ from the target.")
+    elif take.native_format == "unverified":
+        st.warning("The worker could not verify the native format. Check the original before use.")
     st.video(take.original, width=360)
-    st.write(take.picture)
+    if take.picture:
+        st.write(take.picture)
+    else:
+        st.warning("Frame timing could not be verified. Inspection is unavailable. You can still save the original.")
     if take.worker:
         st.caption(take.worker)
-    st.caption("Measured from the saved file. Visual quality and any earlier enhancement remain unverified.")
-    if os.getenv("SILVER_SCREEN_HTTP_RENDER_PREVIEW") == "1":
+    if take.picture and not flagged:
+        st.caption("Measured from the saved file. Review the footage before use. Earlier enhancement is unverified.")
+    if player:
         st.markdown(f"[Open private player](/renders/{take.render_id})")
     st.download_button("Download original MP4", take.original, f"take-{render_id[-6:]}.mp4",
                        "video/mp4", key="dance_library_save", on_click="ignore")
-    if st.button("Inspect this take", key="dance_library_inspect"):
+    if st.button("Inspect this take", disabled=not take.picture, key="dance_library_inspect"):
         return take.original
     st.button("Close preview", key="dance_library_close", on_click=_clear)
     return None

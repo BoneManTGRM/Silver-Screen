@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 COOKIE = "__Host-silver-session"
 TTL = 90 * 86400
 _SECRET = "SILVER_SCREEN_ACCESS_SECRET"
-_OPEN = re.compile(r"/open(?:/(renders/fc-[0-9A-Z]{26}|dance))?")
+_OPEN = re.compile(r"/open(?:/(renders/fc-[0-9A-Z]{26}|desk|dance(?:/(?:test|saved))?))?")
 _PRIVATE = {"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY"}
 
@@ -92,7 +92,9 @@ class StudioAccess:
                                             httponly=True, path="/", samesite="lax")
             return await response(scope, receive, send)
         elif method in ("GET", "HEAD") and (match := _OPEN.fullmatch(path)):
-            return await _landing(match.group(1) or "", valid)(scope, receive, send)
+            route = match.group(1) or ""
+            target = {"dance/test": "dance?view=test", "dance/saved": "dance?view=saved"}.get(route, route)
+            return await _landing(target, valid)(scope, receive, send)
         elif not valid:
             if method == "GET" and "text/html" in conn.headers.get("accept", ""):
                 return await _landing(None, False)(scope, receive, send)

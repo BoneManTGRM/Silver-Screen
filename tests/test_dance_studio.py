@@ -35,6 +35,7 @@ def test_submit_binds_approval_and_driver_to_exact_take(monkeypatch):
         calls.append(args)
         return SimpleNamespace(object_id="test-job")
     monkeypatch.setattr(studio, "modal_function", lambda *a, **k: (None, SimpleNamespace(spawn=spawn)))
+    monkeypatch.setattr(studio, "validate_worker_input", lambda kwargs: None)  # Trim is a tuple in this fixture.
     monkeypatch.setattr(studio.motion, "trim_reference", lambda path, a, b, fps: (a, b, fps))
     sheet = dict(takes=[dict(start=8, end=12, motion="windmill", prompt="test")], size=(720,1280))
     driver = (dict(passed=True, digest=sha256(b"driver").hexdigest()), [])

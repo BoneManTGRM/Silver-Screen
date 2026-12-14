@@ -76,6 +76,10 @@ def cost_notice(model):
         cold = {trials.ANIMATE: "18 GB", trials.DANCER: "50 GB", trials.BASELINE: "no extra weights"}
         st.caption(f"Existing Modal worker · {cold[model]} on cold start. GPU time includes startup, "
                    "downloads and failed runs. One GPU per request. Single-GPU fit is unverified.")
+        if model == trials.DANCER:
+            st.warning("The previous small Wan-Dancer pilot reached about 54 GiB of device memory "
+                       "on an H100. The 48 GB L40S fallback may run out of memory. "
+                       "The updated model has not been measured.")
         with st.expander("Estimate GPU charges"):
             minutes = st.slider("Billable minutes", 1, 45, 10)
             rates = trials.costs(60 * minutes)

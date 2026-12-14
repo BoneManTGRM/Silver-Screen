@@ -26,6 +26,7 @@ def routine(monkeypatch):
     monkeypatch.setattr(studio, "photo_ready", lambda anchor: anchor == buf.getvalue())
     monkeypatch.setattr(studio, "modal_configured", lambda: True)
     monkeypatch.setattr(studio, "modal_function", lambda *a, **kw: (None, SimpleNamespace(spawn=spawn)))
+    monkeypatch.setattr(studio, "validate_worker_input", lambda kwargs: None)  # Trim is a tuple in this fixture.
     monkeypatch.setattr(studio.motion, "trim_reference", lambda path, start, end, fps: (start,end,fps))
     monkeypatch.setattr(dancer, "prepare_audio", lambda audio, duration, start: (audio,start,duration))
     return dict(sheet=sheet, start=8, seed=720, anchor=buf.getvalue(), audio=b"music",
@@ -76,7 +77,7 @@ def test_check_native_length_rejects_missing_rotation_and_retiming(routine, monk
     result=trials.check_freestyle(b"clip", args["sheet"], 15, args["anchor"])
     assert not result["passed"]
     assert {x["code"] for x in result["issues"]} == {
-        "native_format_mismatch", "rotation_unconfirmed", "floorwork_unconfirmed"}
+        "native_format_mismatch", "rotation_unconfirmed", "floorwork_unconfirmed", "freeze_unconfirmed"}
 
 
 def test_switch_dance_tools_and_score_short_freestyle(monkeypatch):

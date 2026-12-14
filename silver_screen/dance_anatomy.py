@@ -82,8 +82,11 @@ def _joint_checks(world, side, metrics):
             forward = np.cross(world["left_hip"] - world["right_hip"], shin)
         toe = p["foot_index"] - p["heel"]
         toe -= shin * np.dot(toe, shin)
-        if np.linalg.norm(toe) > .06 and _angle(forward, toe) > 145:
-            issues.append(side + "backwards_foot")
+        if np.linalg.norm(toe) > .06 and np.linalg.norm(forward) > 1e-6:
+            direction = _angle(forward, toe)
+            metrics[side + "foot_direction_degrees"] = direction
+            if direction > 145:
+                issues.append(side + "backwards_foot")
     return issues
 
 
@@ -163,6 +166,7 @@ class Anatomy:
                 start, end = side + a, side + b
                 if {start, end} <= xyz.keys() and {start, end} <= self.previous.keys():
                     angle = _angle(xyz[end] - xyz[start], self.previous[end] - self.previous[start])
+                    metrics[end + "_rotation_degrees"] = angle
                     if angle > 80 and angle * self.fps > 1700:
                         issues.append(end + "_rotation")
         self.previous = xyz

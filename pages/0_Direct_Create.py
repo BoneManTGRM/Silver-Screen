@@ -16,6 +16,7 @@ import streamlit as st
 from PIL import Image
 
 from silver_screen.action_short import SHOTS
+from silver_screen.dance_quarantine import rejected
 from silver_screen.ai_video import (
     PredictionPending,
     ReplicateVideoClient,
@@ -179,6 +180,8 @@ def load_recent_renders() -> None:
 
 
 def needs_reference_review(job: dict) -> bool:
+    if job.get("studio_rejected") or rejected(job.get("data", b"")):
+        return True
     if job.get("reference_reviewed"):
         return False
     prediction = job["prediction"]
@@ -260,6 +263,8 @@ def refresh_render(job, film_shots, *, wait=False, manual=False):
         else:
             data = read_direct_output(prediction, image=is_image)
         job.update(prediction=prediction, data=data)
+        if not is_image and isinstance(client, ModalComfyUIClient):
+            job["studio_rejected"] = rejected(data, render_id=prediction["id"])
         if isinstance(client, ModalComfyUIClient) and prediction.get("archived") and not job.get("read_saved_render"):
             st.session_state.pop("recent_modal_renders", None)
         if "started" in job:
@@ -483,6 +488,8 @@ if not is_image and not shot and st.checkbox("Use Lucía “Chispa” Reyes", ke
             key=f"expression-{chispa_move}",
             help="The opening photo stays the same. The motion prompt describes how her face changes.",
         )
+        st.info("This mode uses a still photo. For a six-step or a power move, "
+                "[open Dance Studio](/dance?view=test) to check a motion reference first.")
         st.caption(ROUNDS[chispa_move][routine] + " " + EXPRESSIONS[expression])
         st.caption("Choose the move and expression before editing the prompt. Generate uses provider credits.")
         cue = chispa_frame.with_name("break.wav")
@@ -869,8 +876,13 @@ if job:
                 st.caption("Saved in your studio")
         else:
             filename = job.get("filename", "silver-screen.mp4")
+            blocked = job.get("studio_rejected") or rejected(job["data"])
+            if blocked:
+                st.warning("Rejected in Dance Studio. You can keep the original for inspection. "
+                           "Replace the take before using it in a film.")
             if not http_preview:
-                st.success("Your clip is ready.")
+                if not blocked:
+                    st.info("Render complete. Review the picture and movement before using it.")
                 st.video(job["data"], format="video/mp4")
             if review := job["prediction"].get("hand_review"):
                 if message := hand_review_message(review):
@@ -881,7 +893,7 @@ if job:
             if review := job["prediction"].get("body_review"):
                 if not http_preview and (message := body_review_message(review)):
                     (st.warning if review.get("status") != "tracked" else st.caption)(message)
-            if needs_reference_review(job) and st.button("Use this take", key=f"reference-review-{prediction_id}"):
+            if not blocked and needs_reference_review(job) and st.button("Use this take", key=f"reference-review-{prediction_id}"):
                 job["reference_reviewed"] = True
                 retain_film_shot(job, film_shots, job.get("finished_data", job["data"]))
                 st.rerun()
@@ -894,13 +906,24 @@ if job:
                 st.caption(f"Seed {seed}")
             if render_model := job.get("render_model"):
                 st.caption(render_model)
-            if stats := job["prediction"].get("render_stats"):
+            stats = job["prediction"].get("render_stats")
+            if isinstance(stats, dict) and stats:
+                # An archived dance job may carry just model and worker time.
+                # Only label a picture size and cadence that were measured.
                 with st.expander("Render benchmark"):
-                    st.write(f"{stats['model']} · {stats['width']} × {stats['height']} · {stats['fps']} fps")
-                    worker_seconds = stats["gpu_worker_seconds"]
-                    st.write(f"{stats['segments']} render segment(s) · {worker_seconds:.1f}s GPU worker time")
-                    if gpus := stats.get("gpus"):
-                        st.caption(", ".join(gpus))
+                    timing = job["prediction"].get("timing") or stats
+                    if isinstance(stats.get("model"), str):
+                        st.text(stats["model"][:80])
+                    if all(type(timing.get(k)) in (int, float) for k in ("width", "height", "fps")):
+                        st.write(f'{timing["width"]} × {timing["height"]} · {timing["fps"]:g} fps')
+                    if stats.get("native_format") in ("unverified", "mismatch"):
+                        st.warning("Native format needs inspection before use.")
+                    if type(stats.get("segments")) is int:
+                        st.caption(f'{stats["segments"]} render segment(s)')
+                    if type(stats.get("gpu_worker_seconds")) in (int, float):
+                        st.write(f'{stats["gpu_worker_seconds"]:.1f}s GPU worker time')
+                    if isinstance(stats.get("gpus"),list):
+                        st.text(", ".join(g for g in stats["gpus"] if isinstance(g,str))[:120])
                     st.caption(f"{len(job['data']) / 1024**2:.2f} MiB MP4")
             if job_backend == SEEDANCE_LABEL and (metrics := job["prediction"].get("metrics")):
                 if "providerSeconds" in metrics:
@@ -948,7 +971,7 @@ if job:
                     smooth_clip = st.checkbox(
                         "Export at 48 fps", help="Repeats source frames as needed to preserve hands and other fine detail.",
                     )
-                    finish = st.form_submit_button("Preview edited clip")
+                    finish = st.form_submit_button("Preview edited clip", disabled=blocked)
                 if finish:
                     try:
                         if not voice_permission and any(line[0] == "Co-star voice" for line in cloned_lines):
@@ -964,7 +987,7 @@ if job:
                         retain_film_shot(job, film_shots, job["finished_data"])
                     except (VideoGenerationError, VoiceStudioError, OSError, SubprocessError) as exc:
                         st.error(str(exc))
-                if "finished_data" in job:
+                if not blocked and "finished_data" in job:
                     st.video(job["finished_data"], format="video/mp4")
                     st.download_button(
                         "Download edited clip", job["finished_data"], f"{Path(filename).stem}-edited.mp4", "video/mp4",
@@ -1042,6 +1065,10 @@ if not is_image and (shot or film_shots):
             canvas = st.selectbox("Export frame size", list(FILM_CANVASES))
             smooth_film = st.checkbox("Export at 48 fps", value=False, key="smooth-action-film", help="Keeps the original motion and repeats source frames as needed.")
             export = st.form_submit_button("Export film", disabled=not film_shots)
+        if any(rejected(clip) for clip in (film_shots[number] for number in selected)):
+            st.session_state.pop("action_film_export", None)
+            st.warning("Deselect the rejected original or choose a replacement before exporting.")
+            export = False
         if export:
             try:
                 with st.spinner("Assembling your film…"):
@@ -1066,6 +1093,10 @@ if not is_image and custom_shots:
             canvas = st.selectbox("Custom film frame size", list(FILM_CANVASES))
             smooth_film = st.checkbox("Export custom film at 48 fps", help="Keeps the original motion and repeats source frames as needed.")
             export = st.form_submit_button("Export custom film", disabled=not selected)
+        if any(rejected(clip) for clip in (custom_shots[number]["data"] for number in selected)):
+            st.session_state.pop("custom_film_export", None)
+            st.warning("Deselect the rejected original or choose a replacement before exporting.")
+            export = False
         if export:
             try:
                 with st.spinner("Assembling your custom film…"):

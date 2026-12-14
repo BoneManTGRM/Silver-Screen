@@ -13,6 +13,8 @@ from .media_probe import _ffmpeg_path, _ffprobe_path
 
 
 _FPS = 24
+_PICTURE = Fraction(1, _FPS)
+_MAX_GAP = _PICTURE + Fraction(1, 500)  # Up to 2 ms of phone-clock jitter.
 _MAX_OUTPUT = 64 * 1024**2
 _INPUT = [
     "-protocol_whitelist", "file", "-f", "mov", "-enable_drefs", "0",
@@ -21,14 +23,28 @@ _INPUT = [
 ]
 
 
-def _run(command, timeout):
+def _run(command, timeout, *, hdr=False):
     if not command[0]:
         raise ValueError("Dance Studio needs FFmpeg and FFprobe for reference videos.")
     try:
         return subprocess.run(command, check=True, timeout=timeout, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
     except (OSError, subprocess.SubprocessError):
+        if hdr:
+            raise ValueError("Could not prepare the HDR recording. Export a shorter SDR copy "
+                             "or install FFmpeg with zscale and tonemap.") from None
         raise ValueError("Could not read the complete MP4 or MOV. Try a shorter export.") from None
+
+
+def _sdr_filter(info):
+    """Map tagged HLG/PQ phone footage into the motion model's SDR range."""
+    if not info.get("hdr_transfer"):
+        return ""
+    # Apply the same linear-light conversion for scouting and for the private
+    # conditioning clip. No change of speed or spatial crop. Do this after
+    # resizing to bound the intermediate floating-point buffers for 4K input.
+    return (",zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+            "tonemap=tonemap=mobius:desat=2,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
 
 
 def _read(path):
@@ -36,7 +52,8 @@ def _read(path):
     raw = _run([
         _ffprobe_path(), "-v", "error", "-max_alloc", str(128 * 1024**2), *_INPUT,
         "-select_streams", "v:0", "-read_intervals", "%+#14401", "-show_entries",
-        "stream=codec_name,width,height,sample_aspect_ratio,time_base,nb_frames,start_pts,duration_ts:"
+        "stream=codec_name,width,height,sample_aspect_ratio,time_base,nb_frames,start_pts,duration_ts,"
+        "color_transfer:"
         "stream_disposition=attached_pic:stream_side_data=rotation:format=duration:packet=pts,flags",
         "-of", "json", "-i", str(path),
     ], 30)
@@ -64,17 +81,21 @@ def _read(path):
     if rotation % 180:
         width, height = height, width
 
-    if not (0 < tick <= Fraction(1, 24) and .25 <= seconds <= 120 and 0 < container <= 120
-            and 6 <= count <= 14400 and 24 <= count / seconds <= 120):
-        raise ValueError("Choose 0.25–120 seconds of video recorded at 24–120 fps.")
+    # Match the driver's nominal-rate guard. A 24000/1001 source is a real
+    # 24p acquisition, and a phone's individual exposures can straddle slots.
+    if not (0 < tick <= _MAX_GAP and .25 <= seconds <= 120 and 0 < container <= 120
+            and 6 <= count <= 14400 and _FPS - .05 <= count / seconds <= 120):
+        raise ValueError("Choose 0.25–120 seconds at 24–120 fps (including 23.976).")
     if (len(pts) != count or len(data["packets"]) != count or pts[0] != origin
             or not 0 <= origin * tick <= 120 or pts[-1] >= 2**53):
         raise ValueError("The recording has incomplete or unreliable frame timestamps.")
     gaps = [b - a for a, b in zip(pts, pts[1:] + [origin + length])]
-    if min(gaps) <= 0 or max(gaps) * tick > Fraction(1, 24) + min(tick, Fraction(1, 500)):
+    if min(gaps) <= 0 or max(gaps) * tick > _MAX_GAP:
         raise ValueError("The recording contains a frame gap or duplicate timestamp. Choose a continuous take.")
     info = dict(duration=seconds, width=width, height=height, fps=count / seconds,
                 variable_rate=len(set(gaps[:-1])) > 1, rotation=rotation)
+    if stream.get("color_transfer") in ("arib-std-b67", "smpte2084"):
+        info["hdr_transfer"] = stream["color_transfer"]
     return info, pts, tick
 
 
@@ -93,19 +114,29 @@ def probe(video: bytes) -> dict:
 
 
 def _samples(pts, tick, start, count):
-    # Each output interval gets exactly one distinct recorded picture. Choose the
-    # picture nearest the midpoint, never reuse one across an empty interval.
+    # Use one distinct picture shown during each requested output interval.
+    # At 23.976 or with phone-clock jitter, a picture can start just before
+    # a slot and be displayed throughout it. Resolve from the end so a later
+    # slot can claim that picture first, without ever duplicating it.
     # Recover frame-aligned cuts (for example 7 / 24) from floating point UI times.
     begin = Fraction(start).limit_denominator(1_000_000)
-    edges = [bisect_left(pts, pts[0] + (begin + Fraction(i, _FPS)) / tick)
-             for i in range(count + 1)]
+    edges = [pts[0] + (begin + i * _PICTURE) / tick for i in range(count + 1)]
     chosen = []
-    for i, (lo, hi) in enumerate(zip(edges, edges[1:])):
-        if lo == hi:
+    hi = len(pts)
+    for i in reversed(range(count)):
+        hi = bisect_left(pts, edges[i+1], hi=hi)
+        lo = bisect_left(pts, edges[i])
+        if lo < hi:
+            mid = (edges[i] + edges[i + 1]) / 2
+            index = min(range(lo, hi), key=lambda k: abs(pts[k] - mid))
+        elif (lo == hi and lo > 0 and (lo == len(pts) or pts[lo] > edges[i])
+              and (edges[i] - pts[lo-1]) * tick < _MAX_GAP):
+            index = lo - 1
+        else:
             raise ValueError("Missing motion frames in the selected range. Choose another take.")
-        mid = pts[0] + (begin + Fraction(2 * i + 1, 2 * _FPS)) / tick
-        chosen.append(min(pts[lo:hi], key=lambda p: abs(p - mid)))
-    return chosen
+        chosen.append(pts[index])
+        hi = index
+    return chosen[::-1]
 
 
 def prepare(video: bytes, start: float, duration: float) -> bytes:
@@ -125,7 +156,8 @@ def prepare(video: bytes, start: float, duration: float) -> bytes:
         terms = [f"eq(pts,{p})" for p in chosen]
         match = "+".join("(" + "+".join(terms[i:i + _FPS]) + ")" for i in range(0, count, _FPS))
         filters = (f"select='{match}',settb=1/24,setpts=N,"
-                   "scale=720:1280:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                   "scale=720:1280:force_original_aspect_ratio=decrease:force_divisible_by=2"
+                   f"{_sdr_filter(info)},"
                    "pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1")
         output = Path(root, "motion.mp4")
         # Preserve source PTS up to selection. FFmpeg applies the MOV display
@@ -142,10 +174,11 @@ def prepare(video: bytes, start: float, duration: float) -> bytes:
             # Give each packet one 24 Hz tick and retain B-frame reordering.
             "-bsf:v", "setts=pts=PTS:dts=DTS:duration=1",
             "-fs", str(_MAX_OUTPUT), "-movflags", "+faststart", str(output),
-        ], 120)
+        ], 120, hdr=bool(info.get("hdr_transfer")))
         result, stamps, step = _read(output)
         if (output.stat().st_size > _MAX_OUTPUT or (result["width"], result["height"]) != (720, 1280)
-                or result["rotation"] or result["fps"] != _FPS or step != Fraction(1, _FPS)
+                or result["rotation"] or result.get("hdr_transfer")
+                or result["fps"] != _FPS or step != Fraction(1, _FPS)
                 or stamps != list(range(count))):
             raise ValueError("Could not preserve every selected frame at 24 fps.")
         return output.read_bytes()

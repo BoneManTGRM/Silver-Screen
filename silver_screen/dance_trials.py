@@ -5,7 +5,6 @@ An approved action launches one job. Comparison and playback are CPU-only.
 from __future__ import annotations
 
 import io
-from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -42,8 +41,7 @@ def submit_trial(model, sheet, start, seed, anchor, audio, *, approved, reviewed
     if freestyle:
         if model != DANCER:
             raise ValueError("Freestyle requires the music model.")
-    elif (duration != 5 or not video or not driver or not driver[0]["passed"]
-          or driver[0]["digest"] != sha256(video).hexdigest()):
+    elif duration != 5 or not driver or not studio.verified_driver(sheet, video, driver[0]):
         raise ValueError("Compare against a verified five-second reference window.")
     if sheet.get("require_identity") and not studio.photo_ready(anchor):
         raise ValueError("Choose a clear, single-person reference before rendering.")
@@ -63,6 +61,7 @@ def submit_trial(model, sheet, start, seed, anchor, audio, *, approved, reviewed
             path.write_bytes(video)
             segment = motion.trim_reference(path, start, start+duration, studio.FPS)
         kwargs.update(reference=segment, fps=studio.FPS, steps=10, motion_prompt=trial["motion"])
+        studio.validate_worker_input(kwargs)
     else:
         # Use only the existing 14B function, never an arbitrary default reference workflow.
         kind, client = "video", None
@@ -85,13 +84,7 @@ def check_freestyle(clip, sheet, duration, anchor):
     if (report["frames"] != frames or abs(report["fps"] - 30) > .001
             or (report["width"], report["height"]) != tuple(sheet["size"])):
         report["issues"].append(dict(code="native_format_mismatch"))
-    studio.check_footwork(report, poses, sheet, end=duration)
-    for shot in sheet["shots"]:
-        if shot["power"] and shot["end"] <= duration:
-            lo = round(shot["start"] * 30)
-            hi = round(shot["end"] * 30)
-            if not motion.rotation_evidence(poses[lo:hi], 9/16):
-                report["issues"].append(dict(code="rotation_unconfirmed", start=shot["start"]))
+    studio.check_choreography(report, poses, sheet, end=duration)
     report["beat_alignment"] = studio.beat_alignment(poses, report["fps"], 9/16,
                                                      sheet["music"]["beats"], 0, frames/30)
     report["passed"] = not report["issues"]

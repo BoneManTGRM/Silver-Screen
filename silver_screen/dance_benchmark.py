@@ -30,8 +30,8 @@ def _measure(data, sheet, start, end, anchor, driver):
     match = studio.match_motion(track, usable, start, reference["fps"],
                                 reference["width"]/reference["height"],
                                 output_fps=fps, output_aspect=aspect)
-    if match["coverage"] < .8 or match["degrees_p90"] > 45:
-        issues.append({"code": "reference_motion_mismatch"})
+    studio.check_motion_match(report, match, 0, len(usable))
+    studio.motion.check_holds(report, usable, sheet, start=start, end=end)
     studio.check_footwork(report, usable, sheet, start=start, end=end, driver=driver)
     beats = sheet["music"]["beats"]
     timing = studio.beat_alignment(usable, fps, aspect, beats, start, end)

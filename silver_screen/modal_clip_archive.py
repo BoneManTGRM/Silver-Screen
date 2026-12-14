@@ -150,7 +150,7 @@ def delete_saved_media(volume: Any, render_id: str, *, image: bool) -> None:
     filename = Path(clip_filename(render_id))
     with volume.batch_upload(force=True) as upload:
         upload.put_file(BytesIO(b"\n"), f"/{filename.with_suffix('.deleted').name}")
-    targets = (filename.with_suffix(".png"),) if image else (filename, filename.with_suffix(".json"))
+    targets = (filename.with_suffix(".png"),) if image else (filename, filename.with_suffix(".json"), filename.with_suffix(".rejected"))
     for target in targets:
         try:
             volume.remove_file(f"/{target.name}")

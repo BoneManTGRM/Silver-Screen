@@ -14,8 +14,9 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from .ai_video import PredictionPending, VideoGenerationError
+from .dance_quarantine import rejected
 from .face_review import face_review_message
-from .hand_review import body_review_message
+from .hand_review import body_review_message, hand_review_message
 from .modal_clip_archive import MODAL_RENDER_ID
 from .modal_renderer import ModalComfyUIClient
 
@@ -64,8 +65,10 @@ def _retrieve_render(render_id: str) -> tuple[dict, bytes | None]:
         prediction = client.get_prediction(render_id, prefer_saved=True)
         if prediction["status"] == "succeeded":
             data = client.read_output(prediction)
-            if data.startswith(b"\x89PNG\r\n\x1a\n") or data[4:8] == b"ftyp":
-                return dict(prediction, timing=_timing(data)), data
+            if data.startswith(b"\x89PNG\r\n\x1a\n"):
+                return prediction, data
+            if data[4:8] == b"ftyp":
+                return dict(prediction, timing=_timing(data), rejected=rejected(data, render_id=render_id)), data
             return {"status": "failed", "error": "Modal returned an unreadable media file."}, None
         return prediction, None
     except PredictionPending as exc:
@@ -89,7 +92,7 @@ def _store_check(render_id: str, check: Future) -> None:
             _CACHE.popitem(last=False)
 
 
-def poll_modal_render(render_id: str, *, refresh: bool = False) -> tuple[dict, bytes | None]:
+def poll_modal_render(render_id: str, *, refresh: bool = False, wait: float = 1.5) -> tuple[dict, bytes | None]:
     started = False
     with _LOCK:
         cached = _CACHE.get(render_id)
@@ -105,7 +108,7 @@ def poll_modal_render(render_id: str, *, refresh: bool = False) -> tuple[dict, b
         if started:
             check.add_done_callback(lambda complete: _store_check(render_id, complete))
         try:
-            result = check.result(timeout=1.5)
+            result = check.result(timeout=wait)
         except TimeoutError:
             pass
         else:
@@ -129,36 +132,61 @@ def _render_page(request: Request) -> Response:
     return HTMLResponse(render_preview_html(render_id, standalone=True), headers=_PRIVATE)
 
 
-def _read_render(request: Request) -> tuple[dict, bytes | None]:
+def _read_render(request: Request, *, media: bool = False) -> tuple[dict, bytes | None]:
     render_id = request.path_params["render_id"]
     if not MODAL_RENDER_ID.fullmatch(render_id):
         return {"status": "missing", "error": "This render link is invalid."}, None
-    return poll_modal_render(render_id, refresh=request.query_params.get("refresh") == "1")
+    try:
+        # Safari may request the next byte range after the prior 60 s entry
+        # has expired. Let an in-flight archive read finish for media requests.
+        # Status polling stays short so that a busy worker doesn't freeze the UI.
+        return poll_modal_render(render_id, refresh=request.query_params.get("refresh") == "1",
+                                 wait=15.0 if media else 1.5)
+    except Exception:
+        # Never relay worker exceptions, credentials, paths or request bodies.
+        # An interrupted lookup is not evidence that a paid job failed.
+        return {"status": "unavailable", "error": "Status unavailable. Check the same job again."}, None
 
 
 def _render_status(request: Request) -> Response:
     prediction, data = _read_render(request)
     result = {
-        key: prediction[key] for key in ("status", "error", "warning", "notice", "progress", "render_stats")
+        key: prediction[key] for key in ("status", "error", "warning", "notice", "progress")
         if key in prediction
     }
     if data is not None:
         result["image"] = data.startswith(b"\x89PNG\r\n\x1a\n")
+        if not result["image"]:
+            result["rejected"] = prediction.get("rejected") is True or rejected(data)
+        # The player needs a model label and format targets. Keep private worker metadata
+        # out of the status response, including untrusted historical sidecars.
+        stats = prediction.get("render_stats")
+        if isinstance(stats, dict) and stats.get("model") in (
+                "Wan-Dancer", "Wan-Animate-2", "Wan 2.2 I2V A14B", "Wan 2.2 14B", "Wan 2.2 5B"):
+            result["render_stats"] = {"model": stats["model"]}
+            if stats.get("native_format") in ("matched", "mismatch", "unverified"):
+                result["render_stats"]["native_format"] = stats["native_format"]
+            for name, maximum in (("target_frames", 14400), ("target_fps", 120)):
+                value = stats.get(name)
+                if type(value) is int and 0 < value <= maximum:
+                    result["render_stats"][name] = value
         if prediction.get("timing"):
             result["timing"] = prediction["timing"]
-        if review := prediction.get("face_review"):
-            result["face_notice"] = face_review_message(review)
-            result["face_needs_review"] = review.get("status") in {"possible_drift", "inconclusive", "unavailable"}
-        if review := prediction.get("body_review"):
-            result["body_notice"] = body_review_message(review)
-            result["body_needs_review"] = review.get("status") in {"possible_distortion", "inconclusive", "unavailable"}
+        for subject, expected, describe in (("face", "matched", face_review_message),
+                                            ("body", "tracked", body_review_message),
+                                            ("hand", "tracked", hand_review_message)):
+            review = prediction.get(subject + "_review")
+            if not isinstance(review, dict) or not isinstance(review.get("status"), str):
+                continue
+            result[subject + "_notice"] = describe(review)
+            result[subject + "_needs_review"] = review["status"] != expected
     return JSONResponse(result, status_code=404 if result["status"] == "missing" else 200, headers=_PRIVATE)
 
 
 def _render_media(request: Request) -> Response:
-    prediction, data = _read_render(request)
+    prediction, data = _read_render(request, media=True)
     if data is None:
-        status = 404 if prediction["status"] in {"failed", "canceled", "missing"} else 409
+        status = 404 if prediction["status"] in {"failed", "canceled", "cancelled", "missing"} else 409
         return Response(status_code=status, headers=_PRIVATE)
     image = data.startswith(b"\x89PNG\r\n\x1a\n")
     media_type = "image/png" if image else "video/mp4"

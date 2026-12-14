@@ -34,11 +34,11 @@ _CHECKS = {
     "Movement": (
         "Watch the affected step against the reference and the beat. Check for stalls and sudden jumps.",
         "skeleton_jump trajectory_jump repeated_frames insufficient_motion "
-        "reference_motion_mismatch footwork_reference_mismatch",
+        "reference_motion_mismatch footwork_reference_mismatch freeze_unstable limb_motion_mismatch",
     ),
     "Step verification": (
         "Check the entire step or revolution with both shoes and the supporting hand in view.",
-        "floorwork_unconfirmed rotation_unconfirmed",
+        "floorwork_unconfirmed rotation_unconfirmed freeze_unconfirmed",
     ),
     "Body tracking": (
         "Use a clear view of one performer. Keep the hands, hips and shoes inside the frame.",
@@ -56,6 +56,10 @@ _CHECKS = {
     "Framing and format": (
         "Check full-body framing, duration, dimensions and native frame rate before export.",
         "body_cropped duration_mismatch native_format_mismatch reference_below_24_fps",
+    ),
+    "Rejected original": (
+        "Replace this rejected source. You can keep the original for review.",
+        "original_rejected",
     ),
     "Other checks": (
         "Check the original clip and inspect again. The analyzer returned an unfamiliar finding.",
@@ -206,9 +210,14 @@ def review_summary(report: dict) -> dict:
                 anatomy_coverage=_metrics(report.get("anatomy_coverage"),
                     "both_hands_frames one_hand_frames all_segments_frames all_reference_segments_frames balance_frames"),
                 motion_match=_metrics(report.get("motion_match"),
-                    "coverage degrees_p90 leg_coverage leg_degrees_p90"),
+                    "coverage degrees_p90 leg_coverage leg_degrees_p90 arm_coverage arm_degrees_p90"),
+                take_matches=_rows(report.get("take_matches"),
+                    "first_frame end_frame coverage degrees_p90 arm_coverage arm_degrees_p90 leg_coverage leg_degrees_p90"),
                 footwork=_rows(report.get("footwork"),
-                    "start end tracked_frames supported_frames visible_leg_fraction ankle_travel leg_coverage leg_degrees_p90"),
+                    "start end tracked_frames supported_frames visible_leg_fraction ankle_travel leg_coverage leg_degrees_p90 crossing_changes weaker_ankle_travel "
+                    "extension_frames sweep_sides shoe_separation_travel"),
+                holds=_rows(report.get("holds"),
+                    "start end first_frame end_frame frames tracked_frames supported_frames drift_torsos"),
                 beat_alignment=_rows(report.get("beat_alignment"), "beat nearest_hit_ms"),
                 repairs=_rows(report.get("repairs"), "first_frame end_frame start end"),
                 lanes=lanes, flagged_frames=sum(b-a for a, b in spans),

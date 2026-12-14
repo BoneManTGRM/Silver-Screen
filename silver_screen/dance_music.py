@@ -6,6 +6,7 @@ Tempo and meter estimates assume a 4/4 recording with a mostly steady pulse.
 from __future__ import annotations
 
 import io
+import json
 import math
 from pathlib import Path
 import re
@@ -15,7 +16,7 @@ import wave
 
 import numpy as np
 
-from .media_probe import _ffmpeg_path
+from .media_probe import _ffmpeg_path, _ffprobe_path
 
 _RATE = 48000
 _TAU = 2 * np.pi
@@ -151,10 +152,15 @@ def _run(*args: str, timeout: int = 45) -> subprocess.CompletedProcess:
 
 def _decode(path: Path, duration: float) -> np.ndarray:
     result = _run(*_INPUT, "-i", str(path), "-map", "0:a:0", "-t", str(duration),
-                  "-ac", "1", "-ar", "12000", "-f", "f32le", "-")
-    mono = np.frombuffer(result.stdout, dtype="<f4")
+                  "-ac", "2", "-ar", "12000", "-f", "f32le", "-")
+    stereo = np.frombuffer(result.stdout, dtype="<f4").reshape(-1, 2)
+    mono = stereo.mean(axis=1)
     if len(mono) < round(12000*duration) - 120:
         raise ValueError("The soundtrack is shorter than the performance.")
+    # Opposite-polarity channels can vanish when downmixed to mono.
+    # Analyze one channel in that case. Never discard a channel in delivery.
+    if np.max(np.abs(mono)) < .1 * np.max(np.abs(stereo)):
+        mono = stereo[:, np.argmax(np.max(np.abs(stereo), axis=0))]
     if not np.isfinite(mono).all() or np.max(np.abs(mono)) < 1e-4:
         raise ValueError("The soundtrack is silent or invalid.")
     return mono
@@ -258,50 +264,163 @@ def _video_info(path: Path) -> dict:
     return {"width": int(video[1]), "height": int(video[2]), "fps": float(video[3])}
 
 
+def _stereo(path: Path, duration: float, start: float = 0) -> np.ndarray:
+    """Extract exactly the scored PCM samples, including fractional take boundaries."""
+    if not 0 <= start < 120 or not 0 < duration <= 120 or start + duration > 120.000001:
+        raise ValueError("Choose a valid soundtrack interval.")
+    lo = round(start*_RATE)
+    hi = round((start + duration)*_RATE)
+    data = _run(*_INPUT, "-i", str(path), "-map", "0:a:0",
+                "-af", f"aresample={_RATE},atrim=start_sample={lo}:end_sample={hi},asetpts=PTS-STARTPTS",
+                "-ac", "2", "-ar", str(_RATE), "-f", "f32le", "-").stdout
+    samples = np.frombuffer(data, dtype="<f4").reshape(-1, 2)
+    missing = hi - lo - len(samples)
+    if missing < 0 or missing > _RATE//100 or not len(samples):
+        raise ValueError("The soundtrack is shorter than the performance.")
+    if not np.isfinite(samples).all() or np.abs(samples).max() < 1e-4:
+        raise ValueError("The soundtrack is silent or invalid.")
+    # The beat analyzer allows 10 ms of decoder rounding at the very end.
+    return np.pad(samples, ((0, missing), (0, 0)))
+
+
+def _master_audio(track: Path, duration: float) -> tuple[Path, dict]:
+    """Meter the actual AAC result. Retry only the mix if AAC introduced overs."""
+    pcm = _stereo(track, duration)
+    pcm[-2400:] *= np.linspace(1, 0, 2400)[:, None]
+    gain = min(1., .88 / max(1e-8, float(np.abs(pcm).max())))
+    raw, encoded = track.with_suffix(".f32"), track.with_suffix(".m4a")
+    for _ in range(3):
+        (pcm*gain).astype("<f4").tofile(raw)
+        _run("-y", "-f", "f32le", "-ar", str(_RATE), "-ac", "2", "-i", str(raw),
+             "-c:a", "aac", "-b:a", "256k", "-movie_timescale", str(_RATE), str(encoded))
+        log = _run(*_INPUT, "-i", str(encoded), "-map", "0:a:0", "-af",
+                   "ebur128=peak=true:framelog=verbose", "-f", "null", "-").stderr
+        peak = re.search(rb"Peak:\s+(-?[\d.]+) dBFS", log)
+        loudness = re.search(rb"Integrated loudness:\s+I:\s+(-?[\d.]+) LUFS", log)
+        if not peak or not loudness:
+            raise ValueError("Could not measure the encoded soundtrack.")
+        dbtp, lufs = float(peak[1]), float(loudness[1])
+        # Turn down hot masters without compressing the transients of a
+        # quieter recording. Meter rounds to 0.1 dB, hence a small guard.
+        if dbtp <= -1.1 and lufs <= -14:
+            return encoded, dict(true_peak_dbtp=dbtp, integrated_lufs=lufs,
+                                 gain_db=round(20*math.log10(gain), 2), samples=len(pcm))
+        gain *= 10 ** (min(-1.8 - dbtp, -14.3 - lufs) / 20)
+    raise ValueError("The compressed soundtrack exceeds its peak ceiling. Choose a quieter mix.")
+
+
+def _verify_mix(output: Path, samples: int):
+    """Verify audio timing on the muxed stream, excluding AAC encoder delay."""
+    ffprobe = _ffprobe_path()
+    if not ffprobe:
+        return  # Preserve standalone export on hosts with only imageio-ffmpeg.
+    try:
+        check = subprocess.run([ffprobe, "-v", "error", "-select_streams", "a:0",
+                                "-show_entries", "stream=codec_name,channels,sample_rate,start_pts,duration_ts,time_base",
+                                "-of", "json", str(output)], capture_output=True, check=True, timeout=30)
+        info = json.loads(check.stdout)["streams"][0]
+        if (info["codec_name"] == "aac" and info["channels"] == 2
+                and int(info["sample_rate"]) == _RATE and info["time_base"] == f"1/{_RATE}"
+                and int(info["start_pts"]) == 0 and int(info["duration_ts"]) == samples):
+            return
+    except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError, IndexError):
+        pass
+    raise ValueError("Could not verify stereo audio timing against the final picture.")
+
+
+def _deliver(root, sources, native, audio, duration, full_hd, *, split=False):
+    track, output = root / "track", root / "output.mp4"
+    track.write_bytes(audio)
+    encoded, levels = _master_audio(track, duration)
+    w, h, fps = native["width"], native["height"], native["fps"]
+    count = round(duration*fps)
+    unit = 120 if full_hd else min(120, 2*math.ceil(max(w/18, h/32)))
+    width, height = unit*9, unit*16
+    inputs = []
+    for source in sources:
+        inputs.extend([*_INPUT, "-threads", "1", "-i", str(source)])
+    if split:
+        # The concat demuxer uses the *container* length, including scratch
+        # audio, and can misread mixed MP4 track timescales. Each approved
+        # constant-rate take starts at frame zero on its own picture clock.
+        sections = "".join(f"[{i}:v:0]settb=1/{fps},setpts=N,setsar=1[t{i}];"
+                           for i in range(len(sources)))
+        refs = "".join(f"[t{i}]" for i in range(len(sources)))
+        chain = sections + refs + f"concat=n={len(sources)}:v=1:a=0,settb=1/{fps},setpts=N,"
+    else:
+        chain = f"[0:v:0]trim=end_frame={count},setpts=PTS-STARTPTS,"
+    chain += (f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2:"
+              f"flags=lanczos,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,"
+              "eq=contrast=1.025:saturation=1.035,format=yuv420p[master]")
+    clock = []
+    if fps == int(fps):
+        # FFmpeg 7 can give the last picture zero duration behind a complex
+        # filter. Set one tick per native frame for integer-cadence masters.
+        clock = ["-enc_time_base", f"1:{int(fps)}", "-video_track_timescale", str(int(fps)),
+                 "-bsf:v", "setts=pts=PTS:dts=DTS:duration=1"]
+    check = _run(*inputs, *_INPUT, "-i", str(encoded),
+                 "-filter_complex_threads", "2", "-filter_complex", chain,
+                 "-map", "[master]", "-map", f"{len(sources)}:a:0", "-map_metadata", "-1",
+                 "-map_chapters", "-1", "-fps_mode", "passthrough", "-c:v", "libx264",
+                 "-preset", "fast", "-crf", "16", "-threads", "4", "-c:a", "copy",
+                 *clock, "-movie_timescale", str(_RATE), "-movflags", "+faststart",
+                 "-progress", "pipe:1", str(output), timeout=600)
+    frames = re.findall(rb"(?m)^frame=(\d+)", check.stdout)
+    if not frames or int(frames[-1]) != count:
+        raise ValueError("Picture is shorter than the performance. Replace the missing shots.")
+    delivery = _video_info(output)
+    if (delivery["width"], delivery["height"]) != (width, height) or abs(delivery["fps"] - fps) > .01:
+        raise ValueError("Final picture format changed unexpectedly.")
+    _verify_mix(output, levels["samples"])
+    return output.read_bytes(), {
+        "native": native, "delivery": delivery, "frames": count,
+        "upscaled": min(width/w, height/h) > 1,
+        "interpolated": False,
+        "audio": "Stereo AAC 48 kHz", "mix": levels,
+        "grade": "Contrast +2.5%, saturation +3.5%",
+    }
+
+
+def deliver_takes(clips, starts, audio: bytes, duration: float, *, fps=24, full_hd=True):
+    """Join verified takes at exact frame boundaries with a single picture encode."""
+    from .dance_temporal import _probe
+
+    _validate(duration)
+    if (not clips or len(clips) != len(starts) or starts[0] != 0
+            or type(fps) is not int or not 1 <= fps <= 120):
+        raise ValueError("Provide a complete sequence of scored takes.")
+    edges = [*starts, duration]
+    if any(not math.isfinite(t) or abs(round(t*fps) - t*fps) > 1e-6 for t in edges):
+        raise ValueError("Take boundaries must be on native frames.")
+    cuts = [round(t*fps) for t in edges]
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        paths = []
+        for i, clip in enumerate(clips):
+            path = root / f"take{i}.mp4"
+            path.write_bytes(clip)
+            info = _probe(path)
+            if i == 0:
+                native = dict(width=info.width, height=info.height, fps=fps)
+            if (info.frames != cuts[i+1]-cuts[i] or abs(info.fps-fps) > .001
+                    or (info.width, info.height) != (native["width"], native["height"])):
+                raise ValueError(f"Take {i+1} does not match the scored frame count, size or cadence.")
+            paths.append(path)
+        data, metadata = _deliver(root, paths, native, audio, duration, full_hd, split=True)
+        metadata["cut_frames"] = cuts[1:-1]
+        return data, metadata
+
+
 def deliver_video(video: bytes, audio: bytes, duration: float = 15,
                   full_hd: bool = True) -> tuple[bytes, dict]:
     """Fit the entire dancer on a 9:16 canvas, preserving input frame timing.
 
-    All dimensions and rates in 'native' describe the supplied render. No
-    assumption is made about enhancements performed upstream by a provider.
+    Native dimensions and rate describe the supplied render. Upstream
+    enhancements are unknown.
     """
     _validate(duration)
     with tempfile.TemporaryDirectory() as folder:
-        source, track, output = (Path(folder)/p for p in ("render", "track", "output.mp4"))
+        root = Path(folder)
+        source = root / "render"
         source.write_bytes(video)
-        track.write_bytes(audio)
-        native = _video_info(source)
-        _decode(track, duration)
-        w, h = native["width"], native["height"]
-        unit = 120 if full_hd else min(120, 2*math.ceil(max(w/18, h/32)))
-        width, height = unit*9, unit*16
-        # Preserve the entire silhouette, including hands and feet in freezes.
-        # A slight contrast/saturation lift avoids whitening skin or crushing shadows.
-        vf = (
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease:"
-            "force_divisible_by=2:flags=lanczos,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,"
-            "eq=contrast=1.025:saturation=1.035,format=yuv420p"
-        )
-        _run(*_INPUT, "-i", str(source), *_INPUT, "-i", str(track),
-             "-map", "0:v:0", "-map", "1:a:0", "-map_metadata", "-1", "-map_chapters", "-1",
-             "-t", str(duration), "-vf", vf, "-fps_mode", "passthrough", "-c:v", "libx264",
-             "-preset", "fast", "-crf", "16", "-threads", "4",
-             "-af", f"afade=t=out:st={duration-0.05}:d=0.05,alimiter=limit=0.93:level=false:latency=1",
-             "-ar", "48000", "-ac", "2", "-c:a", "aac", "-b:a", "256k",
-             "-movflags", "+faststart", str(output), timeout=600)
-        delivery = _video_info(output)
-        # The audio track can mask truncated picture duration at container level.
-        check = _run(*_INPUT, "-i", str(output), "-map", "0:v:0", "-progress",
-                     "pipe:1", "-f", "null", "-", timeout=180)
-        times = re.findall(rb"out_time_us=(\d+)", check.stdout)
-        if not times or int(times[-1])/1e6 < duration - 1/native["fps"]:
-            raise ValueError("Picture is shorter than the performance. Replace the missing shots.")
-        return output.read_bytes(), {
-            "native": native,
-            "delivery": delivery,
-            "upscaled": min(width/w, height/h) > 1,
-            "interpolated": False,
-            "audio": "Stereo AAC 48 kHz",
-            "grade": "Contrast +2.5%, saturation +3.5%",
-        }
+        return _deliver(root, [source], _video_info(source), audio, duration, full_hd)

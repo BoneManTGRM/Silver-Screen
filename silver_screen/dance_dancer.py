@@ -21,19 +21,19 @@ from .dance_weights import WEIGHTS as ANIMATE_WEIGHTS
 
 _GLOBAL = "wan2.2_dancer_14b_global_fp8_scaled.safetensors"
 _LOCAL = "wan2.2_dancer_14b_local_fp8_scaled.safetensors"
-_LORA = "wan2.1_i2v_lora_rank64_lightx2v_4step.safetensors"
+_LORA = "lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors"
 _TEXT = "umt5_xxl_fp16.safetensors"
 _VAE = "Wan2_1_VAE_bf16.safetensors"
 _VISION = "clip_vision_h.safetensors"
 _BASE = "https://huggingface.co/Comfy-Org/Wan-Dancer/resolve/507e392c8e99885c2c387bf2cdef083ec05244b0/diffusion_models/"
-# SHA-256 from the pinned LFS records. Prefer the publisher's Apache-2.0
-# LightX2V ComfyUI adapter over the template's third-party conversion.
+# Comfy-Org publishes the exact adapter used by the Dancer template in its
+# Apache-2.0 Wan-Animate-2 bundle. All digests are from pinned LFS records.
 WEIGHTS = {
     "diffusion_models/" + _GLOBAL: (_BASE + _GLOBAL, "e6590802f488979209cb416dee711e55d44f1e651d4dbf7e92b2358fe74a2143"),
     "diffusion_models/" + _LOCAL: (_BASE + _LOCAL, "744b93871a4ca8d9645790dd9a52fe8b2e6876557aac94c930906270d3d9bd60"),
     "loras/" + _LORA: (
-        "https://huggingface.co/lightx2v/Wan2.1-Distill-Loras/resolve/27ae38da91014b947dd39cc3fa78b97cd7b386dd/" + _LORA,
-        "8833bd4fd7c8eabebf0bc8ee5cfaf47f4f310ce116928a02c1adf8941dd4b0f1",
+        "https://huggingface.co/Comfy-Org/Wan-Animate-2/resolve/e7181fe1896b7f2ce34120d1a3663413548240d7/loras/" + _LORA,
+        "85c4a61c30e0497aa44b91d93a893b624708461a56fe5485183b28fa07e2dfb3",
     ),
     "text_encoders/" + _TEXT: (
         "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/"

@@ -72,12 +72,7 @@ def shift_audio(audio: bytes, seconds: float, offset_ms: int) -> bytes:
     with TemporaryDirectory() as folder:
         path = Path(folder, "track")
         path.write_bytes(audio)
-        raw = music._run(*music._INPUT, "-i", str(path), "-map", "0:a:0", "-t", str(seconds),
-                         "-ac", "2", "-ar", str(rate), "-f", "f32le", "-").stdout
-    source = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
-    # Match the score analyzer's 10 ms decoder tolerance.
-    if len(source) < samples - rate//100 or not np.isfinite(source).all():
-        raise ValueError("The music does not cover the scored duration.")
+        source = music._stereo(path, seconds)
     shift = offset_ms * (rate // 1000)
     first, dest = max(0, -shift), max(0, shift)
     length = min(len(source), samples) - first
@@ -230,3 +225,47 @@ def render_sync(sheet: dict, driver: tuple, video: bytes, audio: bytes, *, key: 
     if "applied" in state:
         st.caption(f'Active soundtrack · {active[0]["music"]["offset_ms"]:+d} ms')
     return active
+
+
+def render_take_sync(part: dict, driver: tuple, video: bytes, audio: bytes, *, key: str):
+    """Audition a separate motion take against its position in the full score."""
+    import streamlit as st
+
+    if not driver or not driver[1] or driver[0].get("digest") != sha256(video).hexdigest():
+        return
+    report = driver[0]
+    start, length = part["routine_offset"], part["duration"]
+    token = sha256(f"{key}-{start}-{length}-{sha256(audio).hexdigest()}".encode()).hexdigest()
+    with st.expander("Listen to this take with music"):
+        st.caption(f"Soundtrack {start:.3f}–{start+length:.3f} s · The reference keeps its original timing.")
+        hits = report.get("beat_alignment")
+        if hits and "confidence" in part["music"]:
+            st.write(_label(_summary(part, driver, hits)))
+        if st.button("Play with the scored music", key="hear_take_"+token):
+            st.session_state.pop("take_audition", None)
+            try:
+                with st.spinner("Matching the selected motion to this part of the soundtrack…"):
+                    wav = take_window(audio, start, length)
+                    movie = trials.audition(video, wav, 0, length)
+                    st.session_state["take_audition"] = token, movie, wav
+            except (OSError, ValueError, RuntimeError):
+                st.warning("Couldn’t prepare this preview. Check the music and video lengths.")
+        cached = st.session_state.get("take_audition")
+        if cached and cached[0] == token:
+            st.video(cached[1], width=360)
+            st.download_button("Save practice music for this take", cached[2],
+                               f"rehearsal-{start:.3f}s.wav", "audio/wav", key="save_take_music_"+token)
+
+
+def take_window(audio: bytes, start: float, length: float) -> bytes:
+    """Export a stereo practice cue from the scored song, never its first N seconds by default."""
+    with TemporaryDirectory() as folder:
+        source = Path(folder, "song")
+        source.write_bytes(audio)
+        samples = music._stereo(source, length, start)
+    samples *= min(1., .85 / float(np.abs(samples).max()))
+    out = BytesIO()
+    with wave.open(out, "wb") as stream:
+        stream.setparams((2, 2, 48000, len(samples), "NONE", ""))
+        stream.writeframes(np.rint(samples * 32767).astype("<i2").tobytes())
+    return out.getvalue()

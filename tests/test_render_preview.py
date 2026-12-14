@@ -8,13 +8,19 @@ import pytest
 pytest.importorskip("starlette")
 from starlette.requests import Request
 
-from silver_screen import render_preview
+from silver_screen import dance_quarantine, render_preview
 from silver_screen.face_review import summarize_face_review
 from silver_screen.modal_clip_archive import read_saved_reviews, save_completed_clip
 
 
 RENDER_ID = "fc-" + "1" * 26
 MP4 = b"\x00\x00\x00\x20ftypisom" + b"frame data"
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    monkeypatch.setattr(dance_quarantine, "_volume", lambda: None)
+    monkeypatch.setattr(dance_quarantine, "_seen", set())
 
 
 def request(method="GET", *, byte_range=None, query=b"", render_id=RENDER_ID):
@@ -154,3 +160,66 @@ def test_player_reports_measured_timing_and_preserves_playback_on_probe_failure(
     monkeypatch.setattr(dance_temporal, "_probe", Mock(side_effect=ValueError("variable cadence")))
     assert render_preview._timing(data) == {}
     assert render_preview._render_media(request()).body == data
+
+
+def test_rejected_original_stays_recoverable_but_labeled_and_no_worker_payload(monkeypatch):
+    from hashlib import sha256
+    client = Mock()
+    client.get_prediction.return_value = {
+        "status": "succeeded",
+        "render_stats": {"model": "Wan-Dancer", "prompt": "NEVER-SHARE", "score": float("nan"),
+                         "native_format": "mismatch", "target_frames": 149, "target_fps": 30},
+        "hand_review": {"status": "possible_loss", "first_issue_seconds": 0.5},
+        "body_review": {"status": "insufficient_reference"},
+        "face_review": {"status": "no_reference_face"},
+    }
+    client.read_output.return_value = MP4
+    monkeypatch.setattr(render_preview, "ModalComfyUIClient", lambda: client)
+    volume = Mock()
+    volume.read_file.return_value = iter([sha256(MP4).digest()])
+    monkeypatch.setattr(dance_quarantine, "_volume", lambda: volume)
+    render_preview.clear_render_preview()
+    try:
+        status = json.loads(render_preview._render_status(request()).body)
+        assert status["rejected"] is True and status["status"] == "succeeded"
+        assert status["body_needs_review"] and status["face_needs_review"] and status["hand_needs_review"]
+        assert status["render_stats"] == {"model": "Wan-Dancer", "native_format": "mismatch",
+                                          "target_frames": 149, "target_fps": 30}
+        assert "NEVER-SHARE" not in str(status) and "0.5s" in status["hand_notice"]
+        assert render_preview._render_media(request(query=b"download=1")).body == MP4
+        volume.read_file.assert_called_once_with(RENDER_ID + ".rejected")
+        client.get_prediction.assert_called_once_with(RENDER_ID, prefer_saved=True)
+        assert not client.create_prediction.called
+    finally:
+        render_preview.clear_render_preview()
+
+
+def test_lookup_failure_can_be_rechecked_without_exposing_exceptions(monkeypatch):
+    client = Mock()
+    client.get_prediction.side_effect = [RuntimeError("NEVER-SHARE"), {"status": "succeeded"}]
+    client.read_output.return_value = MP4
+    monkeypatch.setattr(render_preview, "ModalComfyUIClient", lambda: client)
+    render_preview.clear_render_preview()
+    try:
+        first = json.loads(render_preview._render_status(request()).body)
+        assert first["status"] == "unavailable" and "NEVER-SHARE" not in str(first)
+        recovered = json.loads(render_preview._render_status(request(query=b"refresh=1")).body)
+        assert recovered["status"] == "succeeded" and not recovered["rejected"]
+        assert not client.create_prediction.called
+    finally:
+        render_preview.clear_render_preview()
+
+
+def test_safari_range_after_cache_expiry_gets_longer_wait_than_status(monkeypatch):
+    def slow_archive(render_id, *, refresh, wait):
+        if wait < 2:
+            return {"status": "processing"}, None
+        return {"status": "succeeded"}, MP4
+
+    monkeypatch.setattr(render_preview, "poll_modal_render", slow_archive)
+    assert json.loads(render_preview._render_status(request()).body)["status"] == "processing"
+    response = render_preview._render_media(request(byte_range="bytes=-5"))
+    assert response.status_code == 206 and response.body == MP4[-5:]
+    assert response.headers["cache-control"] == "private, no-store"
+    bad = render_preview._render_media(request(byte_range="bytes=33-90"))
+    assert bad.status_code == 416 and bad.headers["content-range"] == f"bytes */{len(MP4)}"

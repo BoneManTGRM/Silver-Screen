@@ -26,6 +26,7 @@ def isolate_take(sheet: dict, index: int) -> dict:
     music = {k: [round(t-start, 6) for t in sheet["music"].get(k, []) if start <= t < end]
              for k in ("beats", "downbeats", "accents")}
     music["bpm"] = sheet["music"]["bpm"]
+    music["confidence"] = sheet["music"].get("confidence", 0)
     active = sum(s["end"]-s["start"] for s in shots if s["active"])
     return dict(takes=[dict(take, start=0., end=duration)], shots=shots, music=music, fps=fps,
                 duration=duration, size=sheet["size"], require_identity=sheet["require_identity"],

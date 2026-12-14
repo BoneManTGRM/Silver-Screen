@@ -38,7 +38,7 @@ def _input(path):
     return ["-protocol_whitelist", "file", "-f", "mov", "-i", str(Path(path).resolve(strict=True))]
 
 
-def _probe(path):
+def _probe(path, *, allow_single_frame=False):
     """Reject unsafe sizes and nonuniform presentation timestamps before repair."""
     args = ["ffprobe", "-v", "error", "-select_streams", "v:0", *_input(path)]
 
@@ -63,8 +63,9 @@ def _probe(path):
         v = _Video(width, height, num / den, int(info["nb_frames"]))
     except (KeyError, IndexError, ZeroDivisionError, ValueError) as exc:
         raise ValueError("Missing video stream, frame count or frame rate.") from exc
+    minimum = 1 if allow_single_frame else 2
     if not (32 <= min(v.width, v.height) <= max(v.width, v.height) <= 4096
-            and 1 <= v.fps <= 120 and 2 <= v.frames <= 120 * v.fps + 0.5):
+            and 1 <= v.fps <= 120 and minimum <= v.frames <= 120 * v.fps + 0.5):
         raise ValueError("Use a clip of at most 120 seconds, 120 fps and 4096 pixels per side.")
     pts = sorted(float(p.get("pts_time", "nan")) for p in query("packet=pts_time")["packets"])
     if len(pts) != v.frames or any(not math.isfinite(t) or abs((t - pts[0]) * v.fps - i) > .15
@@ -168,6 +169,7 @@ def _tracked_face(rgb, points):
         return None, False
     front = False
     radius = 48
+    turns = 0
     if "left_eye" in p and "right_eye" in p:
         left, right = p["left_eye"], p["right_eye"]
         axis = left - right
@@ -176,11 +178,24 @@ def _tracked_face(rgb, points):
             delta = nose - .5*(left + right)
             # Roll-invariant offsets in units of interocular distance.
             along = abs(delta @ axis) / size**2
-            across = abs(delta @ np.array([-axis[1], axis[0]])) / size**2
+            normal = np.array([-axis[1], axis[0]])
+            across = abs(delta @ normal) / size**2
             front = bool(along <= .45 and .05 <= across <= 1.4)
-            radius = max(radius, math.ceil(2.5*size))
+            # An inverted face can score as a different person even against
+            # itself. Pick ONE upright view from the nose/eye geometry before
+            # recognition. No best-of search, resampling or video edits.
+            if .05 <= across <= 1.4:
+                dx, dy = normal if delta @ normal > 0 else -normal
+                if abs(dx) > abs(dy):
+                    turns = -1 if dx > 0 else 1
+                elif dy < 0:
+                    turns = 2
+            # Mirroring a normalized coordinate can turn 64.0 into
+            # 64.00000000000006. Keep the crop identical across quarter turns.
+            radius = max(radius, math.ceil(round(2.5*size, 8)))
     x, y = map(round, nose)
-    return rgb[max(0, y-radius):y+radius, max(0, x-radius):x+radius], front
+    crop = rgb[max(0, y-radius):y+radius, max(0, x-radius):x+radius]
+    return np.rot90(crop, turns) if turns else crop, front
 
 
 def _flow(previous, current, joints):
@@ -331,9 +346,34 @@ def _identity_coverage(boundaries, fps, comparisons, front, failures, required):
                 longest_gap_seconds=max(s["longest_gap_seconds"] for s in segments))
 
 
+def _remeasured(code, metrics, features, *, previous_landmarks=None):
+    """Can this frame actually rule out the prior defect?
+
+    Missing hands and foreshortened or hidden limbs suppress individual
+    checks. A cleaner list of alerts alone cannot establish a repair.
+    """
+    if code in {"finger_geometry", "hand_unresolved", "extra_hand"}:
+        # The old hand alert is not side-specific, so require both.
+        return metrics.get("hands_tracked") == 2
+    if code.startswith("length_"):
+        segment = code.removeprefix("length_").replace("_", " ")
+        return segment in metrics.get("compared_segments", ())
+    if code.endswith("_rotation"):
+        return code + "_degrees" in metrics
+    if code.endswith("_fold"):
+        return code.removesuffix("_fold") + "_degrees" in metrics
+    if code.endswith("_backwards_foot"):
+        return code.removesuffix("_backwards_foot") + "_foot_direction_degrees" in metrics
+    if code.endswith("_appearance_drift"):
+        return code.removesuffix("_appearance_drift") in features
+    if code == "facial_landmark_jump":
+        return previous_landmarks is not None and "landmarks" in features
+    return True
+
+
 def inspect_video(path, *, cuts=(), expected_seconds=None, reference_rgb=None, min_active_fraction=0.,
                   pose_sink: list | None = None, require_identity=False, closing_face=False,
-                  segment_references=None):
+                  segment_references=None, _repair_checks=None):
     """Inspect all presentation frames. Intervals are half-open in seconds.
 
     Require sustained comparison coverage per cut when require_identity is set.
@@ -425,6 +465,10 @@ def inspect_video(path, *, cuts=(), expected_seconds=None, reference_rgb=None, m
                     elif i - seen > math.ceil(v.fps * .5):
                         failures["joint_unresolved_" + joint].add(i)
             features = _appearance(rgb, points)
+            if _repair_checks is not None and i in _repair_checks:
+                _repair_checks[i] = {code for code in _repair_checks[i]
+                                     if not _remeasured(code, metrics, features,
+                                                        previous_landmarks=continuity.face)}
             for key, threshold in (("clothing", 44), ("face", 35)):
                 if key in features:
                     checked[key] += 1
@@ -506,8 +550,11 @@ def replace_segment(path, patch, start, end, output, *, cuts=(), reference_rgb=N
     output = Path(output)
     if output.exists():
         raise FileExistsError(output)
-    v, replacement = _probe(path), _probe(patch)
+    v = _probe(path)
     a, b = round(start * v.fps), round(end * v.fps)
+    # A one-frame flash can be repaired with one real replacement picture.
+    # A single frame still cannot be submitted as a dance take.
+    replacement = _probe(patch, allow_single_frame=True) if b - a == 1 else _probe(patch)
     if (not 0 <= a < b <= v.frames or b - a != replacement.frames
             or (v.width, v.height) != (replacement.width, replacement.height)
             or abs(v.fps - replacement.fps) > .001):
@@ -532,6 +579,10 @@ def replace_segment(path, patch, start, end, output, *, cuts=(), reference_rgb=N
         return {(issue["code"], i) for issue in report["issues"]
                 for i in range(issue["first_frame"], issue["end_frame"])}
 
+    def matches(report):
+        ranges = report.get("identity_coverage", {}).get("matched_ranges", ())
+        return {i for first, stop in ranges for i in range(first, stop)}
+
     with TemporaryDirectory(dir=output.parent) as tmp:
         candidate = Path(tmp) / "candidate.mp4"
         args = ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "2", *_input(path),
@@ -540,14 +591,32 @@ def replace_segment(path, patch, start, end, output, *, cuts=(), reference_rgb=N
                 "-c:v", "libx264", "-threads", "2", "-crf", "14", "-pix_fmt", "yuv420p",
                 "-r", str(fps), "-fps_mode", "cfr", str(candidate)]
         subprocess.run(args, capture_output=True, check=True, timeout=300)
-        report = inspect_video(candidate, **opts)
-        before, after = defects(original), defects(report)
+        before = defects(original)
+        # Only carry check names and frame indices between passes. Never
+        # export keypoints, face features or footage in the report.
+        unchecked = defaultdict(set)
+        identity_codes = {"identity_drift", "identity_review_failed"}
+        for code, frame in before:
+            if code not in identity_codes:
+                unchecked[frame].add(code)
+        report = inspect_video(candidate, **opts, _repair_checks=unchecked)
+        after = defects(report)
+        resolved = before - after
         # A lost detection cannot turn a mismatched face into a repaired one.
         # Check the actual affected frames, not the clip-wide match count.
-        restored = {i for code, i in before - after if code == "identity_drift"}
-        match_ranges = report.get("identity_coverage", {}).get("matched_ranges", ())
-        matches = {i for first, stop in match_ranges for i in range(first, stop)}
-        report["saved"] = report["frames"] == v.frames and after < before and restored <= matches
+        restored = {i for code, i in resolved if code in identity_codes}
+        retained = matches(original).intersection(range(a, b))
+        if report["frames"] != v.frames:
+            report["repair_blocked"] = "frame_count"
+        elif after - before:
+            report["repair_blocked"] = "new_defects"
+        elif not any(a <= i < b for _, i in resolved):
+            report["repair_blocked"] = "no_local_improvement"
+        elif (restored | retained) - matches(report):
+            report["repair_blocked"] = "identity_unverified"
+        elif any(code in unchecked.get(i, ()) for code, i in resolved):
+            report["repair_blocked"] = "tracking_unverified"
+        report["saved"] = "repair_blocked" not in report
         if report["saved"]:
             candidate.chmod(0o600)
             os.link(candidate, output)

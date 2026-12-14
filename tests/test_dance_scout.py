@@ -120,3 +120,18 @@ def test_vfr_phone_samples_display_time_and_orientation(tmp_path, monkeypatch):
     assert light == [True] * 6 + [False] * 18
     assert 0 <= pick["start"] and pick["end"] <= 4
     assert scout.intake.probe(scout.intake.prepare(video, pick["start"], 3))["duration"] == 3
+
+
+def test_scout_validates_the_centisecond_window_that_the_phone_will_send(monkeypatch):
+    inspected = []
+
+    def select(pts, tick, start, count):
+        inspected.append(start)
+        assert count == 72
+
+    monkeypatch.setattr(scout.intake, "_samples", select)
+    # Best start is at 1/6 s, but UI rounds up to .17 then clamps to .16.
+    poses = [{}] + [frame(i) for i in range(18)]
+    pick, = scout._rank(poses, 9/16, timing=([], Fraction(1, 24000)), latest=.16)
+    assert inspected == [pick["start"]] == [.16]
+    assert pick["end"] == 3.16

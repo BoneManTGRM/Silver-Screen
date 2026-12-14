@@ -135,3 +135,16 @@ def test_repair_needs_new_matches_on_drift_frames(monkeypatch, tmp_path, matched
                                 require_identity=True, closing_face=True)
     assert result["saved"] == output.exists() == accepted
     assert len(checks) == 2 and all(c["require_identity"] and c["closing_face"] for c in checks)
+
+
+@pytest.mark.parametrize("turns", [0, 1, 2, 3])
+def test_rolled_face_gets_one_upright_comparison_without_resampling(turns):
+    image = np.random.default_rng(23).integers(0, 256, (240, 320, 3), dtype=np.uint8)
+    pose = dict(FRONT)
+    expected, _ = qc._tracked_face(image, pose)
+    for _ in range(turns):
+        pose = {k: (y, 1 - x, z, c) for k, (x, y, z, c) in pose.items()}
+    rotated = np.rot90(image, turns)
+    crop, front = qc._tracked_face(rotated, pose)
+    assert front and np.array_equal(crop, expected)
+    assert np.shares_memory(crop, rotated)

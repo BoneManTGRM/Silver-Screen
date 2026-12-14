@@ -10,6 +10,8 @@ from silver_screen import dance_session as session, dance_controls as controls
 from silver_screen.dance_identity import pair_signature, photo_for_take, validated_photo
 from silver_screen.dance_stage import CAMERAS, ENVIRONMENTS
 from silver_screen.dance_motion import MOVES
+from silver_screen.dance_frames import render_comparison
+from silver_screen.dance_quarantine import mark_rejected, rejected
 from silver_screen.dance_performance import COMBINATIONS, EXPRESSIONS
 
 
@@ -26,12 +28,25 @@ def show_report(report, *, key="driver"):
         if "leg_coverage" in cue:
             st.caption(f'Legs compared in {cue["leg_coverage"]:.0%} of frames. '
                        'Verify the step order and weight shifts at both speeds.')
+        if "crossing_changes" in cue:
+            st.caption(f'Sustained changes in shoe order · {cue["crossing_changes"]}. '
+                       'Confirm the steps by eye, especially when a shoe is hidden.')
+    for cue in report.get("holds", []):
+        st.caption(f'Freeze · support detected in {cue["supported_frames"]} of {cue["frames"]} frames. '
+                   'Check the planted hand, elbow and shoe for sliding.')
     identity_review = report.get("identity_review")
     if identity_review and (identity_review.get("compared_frames") or
                             any(i["code"].startswith(("identity", "closing_face")) for i in report["issues"])):
         st.caption(f'Face match in {identity_review["matched_frames"]} of '
                    f'{identity_review["compared_frames"]} comparable frames. '
                    'Check the face, braids and outfit at both speeds.')
+    if report.get("take_matches"):
+        with st.expander("Movement compared with each reference"):
+            for i, match in enumerate(report["take_matches"], 1):
+                st.write(f'**Take {i}** · Arms tracked {match["arm_coverage"]:.0%} · '
+                         f'Legs tracked {match["leg_coverage"]:.0%}')
+                st.caption(f'90th percentile error · arms {match["arm_degrees_p90"]:.1f}° · '
+                           f'legs {match["leg_degrees_p90"]:.1f}°')
     coverage = report.get("anatomy_coverage")
     if coverage:
         st.caption(f'Both hands tracked in {coverage["both_hands_frames"]} frames · '
@@ -299,11 +314,19 @@ def takes(state, sheet, anchor, video, approved_driver, auto, floor=None, *, sep
         if token in state["qc"]:
             report = state["qc"][token]
             show_report(report, key="candidate")
+            if not report["passed"]:
+                render_comparison(data, report, selected, key=token, reference=(video, driver[0]),
+                                  offset=part["takes"][local_index]["start"])
             seen = review(data, token, "candidate")
-            if st.button("Accept this take", disabled=not (seen and report["passed"] and approved_driver)):
+            if st.button("Accept this take", disabled=not (seen and report["passed"] and approved_driver and not rejected(data))):
                 state["accepted"][index] = data, report
                 state.pop("master", None)
                 st.rerun()
+    for i, (content, _) in list(state["accepted"].items()):
+        if rejected(content):
+            state["accepted"].pop(i)
+            state.pop("master", None)
+            st.warning(f"Take {i+1} was rejected. Replace it before assembly.")
     st.write("Accepted takes · " + (", ".join(str(i+1) for i in sorted(state["accepted"])) or "None"))
     if len(state["accepted"]) == len(sheet["takes"]) and not jobs:
         hd = st.checkbox("Deliver at 1080 × 1920 with spatial upscale", True)
@@ -311,7 +334,8 @@ def takes(state, sheet, anchor, video, approved_driver, auto, floor=None, *, sep
             state.pop("master", None)
             state["master_hd"] = hd
         if st.button("Assemble, mix and inspect every frame", disabled=not approved_driver):
-            state["master"] = studio.assemble(sheet, state["accepted"], state["audio"], anchor, hd, floor=floor)
+            state["master"] = studio.assemble(sheet, state["accepted"], state["audio"], anchor, hd, floor=floor,
+                drivers=([state["sources"][i][1] for i in range(len(sheet["takes"]))] if separate else driver))
         if "master" in state:
             movie, metadata, qc = state["master"]
             st.json(metadata)
@@ -353,17 +377,33 @@ def inspect_existing(anchor, require_identity, *, library=False):
     _, movie, report, edited = st.session_state[cache]
     show_report(report, key=cache)
     key = sha256(movie + repr(uid).encode()).hexdigest()
+    if library and not edited and not report["passed"] and not rejected(movie):
+        st.caption("Mark this original as rejected to keep it out of future edits. "
+                   "The archive keeps the footage. A repaired version gets its own inspection.")
+        if st.button("Mark original as rejected", key="reject"+key):
+            try:
+                mark_rejected(media_id, movie, confirmed=True)
+            except Exception:
+                st.error("Couldn’t confirm the archive decision. Reopen this take and check its status.")
+            else:
+                st.rerun()
+    if not report["passed"]:
+        render_comparison(movie, report, anchor, key=key)
     watched = review(movie, key, "edit")
     if report["passed"]:
         if watched and edited:
             st.download_button("Save reviewed edit", movie, "reviewed-edit.mp4", "video/mp4")
         return
+    if report.get("frames") and sum(b["end_frame"] - b["first_frame"] for b in report["repairs"]) >= .7 * report["frames"]:
+        st.warning("Most of this take needs attention. Start with a new motion reference before spending "
+                   "time patching individual frames.")
+        st.markdown("[Check a three-second six-step reference](/dance?view=test)")
     spans = report["repairs"]
     if not spans:
         return
     span = st.selectbox("Flagged interval", spans, key="span"+key,
                         format_func=lambda r: f'{r["start"]:.3f}–{r["end"]:.3f} s')
-    first, last = st.slider("Replacement frames, inclusive", 0, report["frames"]-1,
+    first, last = st.slider("Replacement frames, zero-based and inclusive", 0, report["frames"]-1,
                             (span["first_frame"], span["end_frame"]-1), key=key+str(span["first_frame"]))
     st.caption(f'{last-first+1} frames · {report["width"]} × {report["height"]} · {report["fps"]:g} fps')
     patch = st.file_uploader("Replacement footage", type=["mp4","mov"], key="patch"+key)
@@ -374,7 +414,15 @@ def inspect_existing(anchor, require_identity, *, library=False):
             st.session_state[cache] = (uid, candidate, updated, True)
             st.rerun()
         else:
-            st.warning("The edit did not reduce defects without introducing new ones. Previous footage kept.")
+            reasons = {
+                "frame_count": "The frame count changed. Use an exact-length replacement.",
+                "new_defects": "The edit introduced new problems. Check both seams.",
+                "no_local_improvement": "The selected interval still has the same problems.",
+                "identity_unverified": "The replacement hides the face or does not restore the identity match.",
+                "tracking_unverified": "Tracking was lost where the defect occurred. Choose a clearer replacement.",
+            }
+            reason = reasons.get(updated.get("repair_blocked"), "The edit did not reduce defects.")
+            st.warning(reason + " Previous footage kept.")
 
 
 def driver_review(video, driver, uid):
@@ -395,6 +443,8 @@ def separate_takes(signature, sheet, audio, anchor, floor):
     state = controls.work(signature+"-separate", audio)
     index = controls.select_take(sheet)
     part, video, driver, uid = controls.separate_reference(sheet, state, index)
+    from silver_screen.dance_sync import render_take_sync
+    render_take_sync(part, driver, video, audio, key=uid)
     approved = driver_review(video, driver, uid)
     if not anchor:
         st.info("Choose the character photos before rendering.")
@@ -460,7 +510,7 @@ def main():
     if not prepare and st.toggle("Prepare a phone recording or select a section", value=False):
         prepare = True
     if prepare:
-        st.write(f'Use at least {sheet["duration"]:g} seconds of full-body footage at 24 fps or higher. '
+        st.write(f'Use at least {sheet["duration"]:g} seconds of full-body footage at nominal 24 fps (including 23.976) or higher. '
                  "MP4 and MOV up to 2 minutes. Keep shoes, hands and the floor visible.")
     else:
         st.write("Use one full-body performer. Match the score, duration and final expression. "

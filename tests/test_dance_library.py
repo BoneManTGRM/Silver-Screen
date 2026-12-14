@@ -164,3 +164,79 @@ def test_archive_original_and_metadata_measured_from_file(tmp_path: Path, volume
     assert take.original == movie.read_bytes()
     assert take.picture == "144 × 256 · 24 fps · 24 frames · 1.000 s · Stereo"
     assert take.worker.startswith("Wan-Dancer · Seed 72")
+
+
+def test_player_link_prefills_only_valid_id_and_requires_explicit_read(volume, monkeypatch):
+    monkeypatch.setattr(library, "_picture", lambda _: "72 frames")
+    view = app()
+    view.query_params.update(view="saved", take=DANCE)
+    view.run()
+    assert not view.exception and not volume.reads
+    assert view.radio[0].value == "Render ID" and view.text_input[0].value == DANCE
+    click(view, "open")
+    assert view.session_state["selected"] == DANCE
+    reads = volume.reads.copy()
+    view.query_params["take"] = "../" + DIRECT
+    view.run()
+    assert not view.exception and view.radio[0].value == "Recent clips"
+    assert not view.text_input and not view.get("video")
+    assert view.session_state["selected"] is None
+    assert reads == volume.reads
+
+
+def test_pending_job_links_to_player_without_creating_another_job(volume, monkeypatch):
+    monkeypatch.setenv("SILVER_SCREEN_HTTP_RENDER_PREVIEW", "1")
+    view = app()
+    click(view, "refresh")
+    view.selectbox[0].select(PENDING).run()
+    click(view, "open")
+    assert view.info and any(f"](/renders/{PENDING})" in m.value for m in view.markdown)
+    assert not view.get("video") and not view.get("download_button")
+
+
+def test_unverified_timing_preserves_original_and_disables_inspection(volume, monkeypatch):
+    def unsupported(_):
+        raise ValueError("NEVER-SHARE")
+
+    monkeypatch.setattr(library, "_picture", unsupported)
+    view = app()
+    click(view, "refresh")
+    click(view, "open")
+    assert view.warning and "NEVER-SHARE" not in view.warning[0].value
+    assert view.session_state["selected"] == DANCE and view.session_state["inspect"] is None
+    assert view.button(key="dance_library_inspect").disabled
+    assert view.get("video") and view.get("download_button")
+
+
+def test_native_mismatch_warns_with_measured_and_requested_frames(volume, monkeypatch):
+    monkeypatch.setattr(library, "_picture", lambda _: "120 frames")
+    volume.files[DANCE+".json"] = json.dumps({"render_stats": {
+        "model": "Wan-Dancer", "native_format": "mismatch", "target_fps": 30, "target_frames": 149,
+    }}).encode()
+    view = app()
+    click(view, "refresh")
+    click(view, "open")
+    assert "Native format mismatch" in view.warning[0].value
+    assert any("Target 149 frames at 30 fps" in c.value for c in view.caption)
+    assert any("120 frames" in item.value for item in view.markdown)
+
+
+def test_receipt_and_later_local_rejection_show_on_original(volume, monkeypatch):
+    from hashlib import sha256
+    from silver_screen import dance_quarantine
+    monkeypatch.setattr(dance_quarantine, "_seen", set())
+    monkeypatch.setattr(library, "_picture", lambda _: "72 frames")
+    volume.files[DANCE+".rejected"] = sha256(MP4).digest()
+    view = app()
+    click(view, "refresh")
+    view.button(key="dance_library_open").click().run()
+    assert not view.exception and "Rejected for production" in view.error[0].value
+    assert view.get("download_button") and view.get("video")
+    view.selectbox[0].select(DIRECT).run()
+    click(view, "open")
+    assert not view.error
+    reads = volume.reads.copy()
+    dance_quarantine._remember(sha256(MP4+b"two").digest())
+    view.run()
+    assert not view.exception and "Rejected for production" in view.error[0].value
+    assert reads == volume.reads

@@ -56,7 +56,7 @@ def _detector():
         yield detect
 
 
-def _rank(poses, aspect, *, timing=None):
+def _rank(poses, aspect, *, timing=None, latest=None):
     """Keep a rolling window of landmarks, then suppress near-duplicate picks."""
     window = deque(maxlen=_WINDOW)
     candidates = []
@@ -79,6 +79,9 @@ def _rank(poses, aspect, *, timing=None):
         # Beyond one torso length, prefer visibility over larger excursions.
         score = .45 * support + .35 * coverage + .20 * min(1., travel)
         start = (n - _WINDOW) / _RATE
+        if latest is not None:
+            # Validate the exact cut the centisecond phone slider will select.
+            start = min(latest, round(start, 2))
         candidates.append(dict(start=start, end=start + 3, score=score,
                                supported_fraction=support, leg_coverage=coverage))
 
@@ -105,13 +108,16 @@ def _scan(path, metadata, detect):
         raise ValueError("Dance Studio needs FFmpeg for the local scan.")
     scale = min(1., 640 / max(info["width"], info["height"]))
     w, h = max(1, round(info["width"] * scale)), max(1, round(info["height"] * scale))
+    if info.get("hdr_transfer"):
+        w, h = w + w % 2, h + h % 2  # 4:2:0 chroma grid for the SDR conversion
     # Round down so every proposed window fits even at fractional frame rates.
     samples = min(_MAX_SAMPLES, math.floor(info["duration"] * _RATE + 1e-8))
     command = [
         ffmpeg, "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
         "-max_alloc", str(128 * 1024**2), *intake._INPUT, "-i", str(path),
         "-map", "0:v:0", "-an", "-sn", "-dn", "-filter_threads", "2",
-        "-vf", f"setpts=PTS-STARTPTS,fps={_RATE},scale={w}:{h}", "-frames:v", str(samples),
+        "-vf", f"setpts=PTS-STARTPTS,fps={_RATE},scale={w}:{h}{intake._sdr_filter(info)}",
+        "-frames:v", str(samples),
         "-threads", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
     ]
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
@@ -126,7 +132,8 @@ def _scan(path, metadata, detect):
         timeout = Timer(120, proc.kill)
         timeout.start()
         try:
-            picks = _rank(poses(), w / h, timing=(pts, tick))
+            latest = math.floor((info["duration"] - 3 + 1e-8) * 100) / 100
+            picks = _rank(poses(), w / h, timing=(pts, tick), latest=latest)
             if proc.wait(timeout=10):
                 raise ValueError("Could not finish the footwork scan.")
             return picks

@@ -4,6 +4,7 @@ from __future__ import annotations
 from hashlib import sha256
 import io
 import base64
+import json
 from pathlib import Path
 import secrets
 import subprocess
@@ -15,6 +16,7 @@ from PIL import Image, ImageOps
 from . import dance_motion as motion, dance_music as music, dance_performance as performance
 from .ai_video import image_to_data_url
 from .dance_identity import photo_for_take
+from .dance_quarantine import rejected
 from .modal_renderer import ModalComfyUIClient, modal_configured, modal_function
 
 FPS = 24
@@ -66,21 +68,24 @@ def plan(audio, duration, bpm, moves, expression, energy, style, difficulty, cam
 def match_motion(source, output, start, source_fps, aspect, *, output_fps=FPS, output_aspect=9/16):
     """Compare projected bone directions independent of scale and limb lengths."""
     errors = []
-    leg_errors = []
+    leg_errors, arm_errors = [], []
     for index, pose in enumerate(output):
         if not source:
             break
         ref_index = round((start + index / output_fps) * source_fps)
-        ref = source[min(ref_index, len(source)-1)]
+        if not 0 <= ref_index < len(source):
+            continue
+        ref = source[ref_index]
         angles = []
-        legs = []
+        legs, arms = [], []
         for side in ("left_", "right_"):
             for a, b in (("hip", "knee"), ("knee", "ankle"), ("shoulder", "elbow"),
                          ("elbow", "wrist"), ("hip", "shoulder")):
                 vectors = []
                 for points, ratio in ((pose, output_aspect), (ref, aspect)):
                     p, q = points.get(side+a), points.get(side+b)
-                    if p and q and min(p[3], q[3]) >= .5:
+                    if (p and q and all(np.isfinite(v[3]) and v[3] >= .5
+                                       and 0 <= v[0] <= 1 and 0 <= v[1] <= 1 for v in (p, q))):
                         delta = np.array([(p[0]-q[0])*ratio, p[1]-q[1]])
                         if np.linalg.norm(delta) > .015:
                             vectors.append(delta / np.linalg.norm(delta))
@@ -89,13 +94,19 @@ def match_motion(source, output, start, source_fps, aspect, *, output_fps=FPS, o
                     angles.append(angle)
                     if b in ("knee", "ankle"):
                         legs.append(angle)
+                    elif b in ("elbow", "wrist"):
+                        arms.append(angle)
         if len(angles) >= 5:
             errors.append(float(np.median(angles)))
         # Three of four segments ensures that both legs contribute. Hands
         # and shoulders can otherwise hide wholly absent or inverted legs.
         if len(legs) >= 3:
             leg_errors.append(float(np.percentile(legs, 75)))
-    return dict(coverage=len(errors)/max(1, len(output)),
+        if len(arms) >= 3:
+            arm_errors.append(float(np.percentile(arms, 75)))
+    return dict(arm_coverage=len(arm_errors)/max(1, len(output)),
+                arm_degrees_p90=float(np.percentile(arm_errors, 90)) if arm_errors else 180.,
+                coverage=len(errors)/max(1, len(output)),
                 degrees_p90=float(np.percentile(errors, 90)) if errors else 180.,
                 leg_coverage=len(leg_errors)/max(1, len(output)),
                 leg_degrees_p90=float(np.percentile(leg_errors, 90)) if leg_errors else 180.)
@@ -112,7 +123,7 @@ def check_footwork(report, poses, sheet, *, start=0, end=None, driver=None):
         a, b = shot["start"] - start, shot["end"] - start
         lo, hi = round(a*fps), min(len(poses), round(b*fps))
         window = poses[lo:hi]
-        evidence = motion.footwork_evidence(window, aspect)
+        evidence = motion.footwork_evidence(window, aspect, move=shot["move"])
         span = dict(start=a, end=b, move=shot["move"], first_frame=lo, end_frame=hi)
         if not evidence["confirmed"]:
             report["issues"].append(dict(code="floorwork_unconfirmed", **span))
@@ -170,31 +181,65 @@ def inspect(data, seconds, cuts=(), anchor=None, minimum=0., *, require_identity
                                min_active_fraction=minimum, reference_rgb=rgb, pose_sink=poses,
                                require_identity=require_identity, closing_face=closing_face,
                                segment_references=references)
+    if rejected(data):
+        report["issues"].append(dict(code="original_rejected"))
+        report["passed"] = False
     return report, poses
+
+
+def _active_target(sheet, start, end):
+    # The planned freeze is allowed to settle. Its stability is scored separately.
+    hold = sum(max(0., min(end,s["end"])-max(start,s["start"]))
+               for s in sheet.get("shots", []) if not s.get("active", True))
+    return .85*max(0., 1-hold/(end-start))
+
+
+def check_choreography(report, poses, sheet, *, start=0., end=None, driver=None):
+    """Run the same checks on the reference, generated shot and final encode."""
+    end = sheet["duration"] if end is None else end
+    check_footwork(report, poses, sheet, start=start, end=end, driver=driver)
+    motion.check_holds(report, poses, sheet, start=start, end=end)
+    for shot in sheet["shots"]:
+        if not shot.get("power") or not start <= shot["start"] < shot["end"] <= end:
+            continue
+        a, b = shot["start"]-start, shot["end"]-start
+        lo, hi = round(a*report["fps"]), min(len(poses), round(b*report["fps"]))
+        if not motion.rotation_evidence(poses[lo:hi], report["width"]/report["height"]):
+            report["issues"].append(dict(code="rotation_unconfirmed", start=a, end=b,
+                                         first_frame=lo, end_frame=hi))
+    report["passed"] = not report["issues"]
+
+
+def check_motion_match(report, match, first, stop):
+    """The whole-body median can hide two backwards arms or two missing legs."""
+    region = dict(first_frame=first, end_frame=stop)
+    if match["coverage"] < .8 or match["degrees_p90"] > 45:
+        report["issues"].append(dict(code="reference_motion_mismatch", **region))
+    if any(match[side+"_coverage"] < .7 or match[side+"_degrees_p90"] > 45
+           for side in ("arm", "leg")):
+        report["issues"].append(dict(code="limb_motion_mismatch", **region))
+    report["passed"] = not report["issues"]
 
 
 def check_take(data, sheet, index, anchor, driver):
     take = sheet["takes"][index]
-    report, poses = inspect(data, take["end"] - take["start"], anchor=anchor,
+    a, b = take["start"], take["end"]
+    report, poses = inspect(data, b-a, anchor=anchor, minimum=_active_target(sheet, a, b),
                             require_identity=sheet.get("require_identity", False),
                             closing_face=sheet.get("closing_face", False) and index == len(sheet["takes"])-1)
     ref, track = driver
-    match = match_motion(track, poses, take["start"], ref["fps"], ref["width"]/ref["height"],
+    match = match_motion(track, poses, a, ref["fps"], ref["width"]/ref["height"],
                          output_fps=report["fps"], output_aspect=report["width"]/report["height"])
     report["motion_match"] = match
-    check_footwork(report, poses, sheet, start=take["start"], end=take["end"], driver=driver)
-    report["beat_alignment"] = beat_alignment(poses, report["fps"], 9/16, sheet["music"]["beats"],
-                                               take["start"], take["end"])
-    for shot in sheet["shots"]:
-        if shot["power"] and take["start"] <= shot["start"] < take["end"]:
-            if not motion.rotation_evidence(poses, 9/16):
-                report["issues"].append({"code": "rotation_unconfirmed"})
-    if match["coverage"] < .8 or match["degrees_p90"] > 45:
-        report["issues"].append({"code": "reference_motion_mismatch"})
-    if (abs(report["fps"] - FPS) > .001 or
-            (report["width"], report["height"]) != tuple(sheet["size"])):
+    check_choreography(report, poses, sheet, start=a, end=b, driver=driver)
+    check_motion_match(report, match, 0, report["frames"])
+    report["beat_alignment"] = beat_alignment(poses, report["fps"], report["width"]/report["height"],
+                                               sheet["music"]["beats"], a, b)
+    if (abs(report["fps"] - FPS) > .001 or report["frames"] != round((b-a)*FPS)
+            or (report["width"], report["height"]) != tuple(sheet["size"])):
         report["issues"].append({"code": "native_format_mismatch"})
     report["passed"] = not report["issues"]
+    report["take_digest"] = sha256(data).hexdigest()
     return report
 
 
@@ -209,10 +254,30 @@ def prepare_reference(video, start, end):
     return prepare(video, start, end-start)
 
 
+def _motion_signature(sheet):
+    """Bind an inspection to the ordered steps and their actual time windows."""
+    sequence = [(s.get("move"), s["start"], s["end"], s.get("active", True),
+                 s.get("power", False)) for s in sheet.get("shots", [])]
+    # Soundtrack offsets do not change any motion or shot boundaries.
+    return sha256(json.dumps((sheet.get("duration"), sequence),
+                             separators=(",", ":")).encode()).hexdigest()
+
+
+def verified_driver(sheet, video, report):
+    return bool(video and report.get("passed") and not report.get("issues") and not rejected(video)
+                and report.get("digest") == sha256(video).hexdigest()
+                and ("motion_signature" not in report or report["motion_signature"] == _motion_signature(sheet)))
+
+
+def validate_worker_input(settings):
+    """Decode the exact worker input on the studio CPU before any paid call."""
+    from .dance_native import require_driver
+    require_driver(settings)
+
+
 def submit(sheet, index, anchor, video, driver, *, approved, reviewed):
     report, _ = driver
-    if not (approved and reviewed and report["passed"] and anchor and video
-            and report["digest"] == sha256(video).hexdigest()):
+    if not (approved and reviewed and anchor and verified_driver(sheet, video, report)):
         raise ValueError("Approval and verified references are required.")
     take = sheet["takes"][index]
     if sheet.get("require_identity") and not photo_ready(anchor):
@@ -234,6 +299,7 @@ def submit(sheet, index, anchor, video, driver, *, approved, reviewed):
     kwargs = dict(image=image, reference=clip, seed=secrets.randbits(48), fps=FPS, steps=10,
                   video_size=tuple(sheet["size"]), duration=take["end"]-take["start"],
                   motion_prompt=take["motion"])
+    validate_worker_input(kwargs)
     if modal_configured():
         _, function = modal_function("render_wan14", app_setting="SILVER_SCREEN_MODAL_APP")
         return function.spawn("dance", take["prompt"], kwargs).object_id
@@ -249,32 +315,44 @@ def fetch(job, *, stats=None):
     if prediction["status"] == "succeeded":
         if stats is not None:
             stats.update(prediction.get("render_stats") or {})
-        return client.read_output(prediction)
+        data = client.read_output(prediction)
+        if modal_configured():
+            rejected(data, render_id=job)
+        return data
 
 
-def assemble(sheet, accepted, audio, anchor, full_hd, *, floor=None):
-    """Join exact-frame accepted takes, then recheck the encoded delivery."""
-    with TemporaryDirectory() as root:
-        files = []
-        for i in range(len(sheet["takes"])):
-            data, qc = accepted[i]
-            if not qc["passed"]:
-                raise ValueError("Replace rejected footage before assembly.")
-            Path(root, f"{i}.mp4").write_bytes(data)
-            files.append(f"file '{i}.mp4'")
-        Path(root, "cuts.txt").write_text("\n".join(files))
-        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-xerror", "-f", "concat",
-                        "-safe", "1", "-i", "cuts.txt", "-map", "0:v:0", "-an", "-c:v", "copy",
-                        "joined.mp4"], cwd=root, check=True, timeout=90)
-        data, info = music.deliver_video(Path(root, "joined.mp4").read_bytes(), audio,
-                                         sheet["duration"], full_hd=full_hd)
-    cuts = [s["start"] for s in sheet["takes"][1:]]
+def assemble(sheet, accepted, audio, anchor, full_hd, *, floor=None, drivers=None):
+    """Encode the exact accepted frames once, then inspect the actual master."""
+    clips = []
+    for i in range(len(sheet["takes"])):
+        data, qc = accepted[i]
+        if (not qc["passed"] or qc.get("issues") or rejected(data)
+                or ("take_digest" in qc and qc["take_digest"] != sha256(data).hexdigest())):
+            raise ValueError("Replace rejected or changed footage before assembly.")
+        clips.append(data)
+    starts = [s["start"] for s in sheet["takes"]]
+    cuts = starts[1:]
+    data, info = music.deliver_takes(clips, starts, audio, sheet["duration"],
+                                     fps=sheet.get("fps", FPS), full_hd=full_hd)
     photos = [photo_for_take(take, anchor, floor) for take in sheet["takes"]] if floor else None
     report, poses = inspect(data, sheet["duration"], cuts, anchor, .85, segment_photos=photos,
                         require_identity=sheet.get("require_identity", False),
                         closing_face=sheet.get("closing_face", False))
     if sheet.get("shots"):
-        check_footwork(report, poses, sheet)
+        check_choreography(report, poses, sheet)
+    if drivers is not None:
+        # A cut may join unrelated camera angles. Score each at its own origin.
+        split = isinstance(drivers, list)
+        report["take_matches"] = []
+        for i, take in enumerate(sheet["takes"]):
+            reference, track = drivers[i] if split else drivers
+            a = round(take["start"]*report["fps"])
+            b = round(take["end"]*report["fps"])
+            match = match_motion(track, poses[a:b], 0. if split else take["start"],
+                                 reference["fps"], reference["width"]/reference["height"],
+                                 output_fps=report["fps"], output_aspect=report["width"]/report["height"])
+            report["take_matches"].append(dict(first_frame=a, end_frame=b, **match))
+            check_motion_match(report, match, a, b)
     return data, info, report
 
 
@@ -294,20 +372,14 @@ def slow_motion(data):
 
 def inspect_driver(data, sheet):
     report, poses = inspect(data, sheet["duration"], minimum=sheet.get("minimum_activity", .85))
-    check_footwork(report, poses, sheet)
+    check_choreography(report, poses, sheet)
     report["digest"] = sha256(data).hexdigest()
+    report["motion_signature"] = _motion_signature(sheet)
     report["beat_alignment"] = beat_alignment(poses, report["fps"], report["width"]/report["height"],
                                                sheet["music"]["beats"], 0, sheet["duration"])
     if report["fps"] < FPS - .05:
         report["passed"] = False
         report["issues"].append({"code": "reference_below_24_fps"})
-    for shot in sheet["shots"]:
-        if shot["power"]:
-            start, end = shot["start"], shot["end"]
-            section = poses[round(start*report["fps"]):round(end*report["fps"])]
-            if not motion.rotation_evidence(section, report["width"]/report["height"]):
-                report["issues"].append(dict(code="rotation_unconfirmed", start=start, end=end))
-                report["passed"] = False
     return report, poses
 
 

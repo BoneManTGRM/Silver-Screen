@@ -172,6 +172,9 @@ def render_wan14(kind: str, prompt: str, settings: dict) -> bytes | dict:
                 data = _render('video', prompt, params, wan_14b=True, allow_retake=False)
             else:
                 data = _dance_take(prompt, settings, music_driven=kind == 'dancer')
+        if not baseline:
+            from silver_screen.dance_native import measurements
+            stats.update(measurements(data, settings, music_driven=kind == 'dancer'))
         stats.update(gpus=_gpu_names(), seed=settings['seed'],
                      model={'dance': 'Wan-Animate-2', 'dancer': 'Wan-Dancer',
                             'video': 'Wan 2.2 I2V A14B'}[kind])
@@ -533,6 +536,9 @@ def _dance_take(prompt: str, settings: dict, *, music_driven=False) -> bytes:
 
     if not settings.get('audio' if music_driven else 'reference') or not settings.get('image'):
         raise VideoGenerationError('A dance take requires both references.')
+    if not music_driven:
+        from silver_screen.dance_native import require_driver
+        require_driver(settings)
     root = COMFY / 'models'
     if not all((root / name).is_file() for name in WEIGHTS):
         minimum_gb = 54 if music_driven else 21

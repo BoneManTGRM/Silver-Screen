@@ -92,3 +92,16 @@ def test_missing_signing_key_fails_closed(monkeypatch):
         access.take_key()
     with pytest.raises(ValueError):
         access.owner_link(KEY, "http://owner.example")
+
+
+def test_private_card_shortcuts_only_target_the_approved_pages():
+    client = TestClient(access.StudioAccess(backend, KEY), base_url=ORIGIN)
+    for route, target in (("desk","desk"), ("dance/test","dance?view=test"), ("dance/saved","dance?view=saved")):
+        r = client.get("/open/"+route)
+        assert r.status_code == 200 and f'location.replace("/{target}")' in r.text
+        assert "set-cookie" not in r.headers
+        assert client.get("/"+target).status_code == 403
+    assert client.get("/open/dance/freeform").status_code == 403
+    assert client.get("/open/desk/other").status_code == 403
+    assert connect(client).status_code == 204
+    assert client.get("/dance?view=test").text == "authorized"
