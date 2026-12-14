@@ -75,7 +75,8 @@ def test_check_native_length_rejects_missing_rotation_and_retiming(routine, monk
     monkeypatch.setattr(studio,"inspect",inspect)
     result=trials.check_freestyle(b"clip", args["sheet"], 15, args["anchor"])
     assert not result["passed"]
-    assert {x["code"] for x in result["issues"]} == {"native_format_mismatch","rotation_unconfirmed"}
+    assert {x["code"] for x in result["issues"]} == {
+        "native_format_mismatch", "rotation_unconfirmed", "floorwork_unconfirmed"}
 
 
 def test_switch_dance_tools_and_score_short_freestyle(monkeypatch):

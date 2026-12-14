@@ -199,6 +199,9 @@ def compare(sheet, state, anchor, video, approved, review):
 
 def freestyle(signature, sheet, audio, anchor, review, show_report):
     st.subheader("Music-driven freestyle")
+    if any(shot["move"] in studio.motion.FOOTWORK or shot["power"] for shot in sheet["shots"]):
+        st.warning("A music-only take can stay upright or distort the face. For floorwork, "
+                   "choose Six-step test or Create routine and supply a dance video.")
     st.write("Wan-Dancer follows music and an identity image. Use the reference workflow "
              "for prescribed foot placements. No motion video is sent in this mode.")
     if not anchor:

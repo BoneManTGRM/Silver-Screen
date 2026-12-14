@@ -37,8 +37,20 @@ def test_extracts_exact_stereo_window():
 def test_audio_conditioning_reaches_both_passes_and_only_refined_output_is_saved(duration, size):
     graph = _graph("dance", 10, size, duration, "anchor.jpg", "score.wav", .7)
     assert graph["20"]["inputs"]["num_segments"] == duration // 5
-    assert graph["20"]["inputs"]["audio"] == graph["8"]["inputs"]["audio"] == ["2", 0]
+    assert graph["20"]["inputs"]["segment_length"] == 149
+    context = graph["8"]["inputs"]["audio"]
+    assert graph["20"]["inputs"]["audio"] == context
+    if duration == 5:
+        assert context[1] == 0
+        assert graph[context[0]] == {
+            "class_type": "AudioConcat",
+            "inputs": {"audio1": ["2", 0], "audio2": ["2", 0], "direction": "after"},
+        }
+    else:
+        assert context == ["2", 0]
+        assert all(n["class_type"] != "AudioConcat" for n in graph.values())
     assert graph["23"]["inputs"]["audio"] == ["20", 2]
+    assert graph["8"]["inputs"]["video_frames"] == graph["23"]["inputs"]["video_frames"] == 149
     for key, audio_key in (("12", "8"), ("26", "23")):
         node = graph[key]
         assert node["class_type"] == "WanDancerVideo"
@@ -61,10 +73,13 @@ def test_client_preflights_before_upload(monkeypatch):
     client = DancerClient()
     uploads, graph = [], {}
     available = []
+    missing = {"AudioConcat"}
 
     def request(route, data=None, **kwargs):
         if route.startswith("/object_info/"):
             kind = route.split("/")[-1]
+            if kind in missing:
+                return b"{}"
             opts = {key: [available] for key in ("unet_name", "clip_name", "vae_name", "lora_name")}
             return json.dumps({kind: {"input": {"required": opts}}}).encode()
         if route == "/upload/image":
@@ -79,6 +94,10 @@ def test_client_preflights_before_upload(monkeypatch):
     kwargs = dict(image="data:image/jpeg;base64,YQ==", seed=100)
     with pytest.raises(VideoGenerationError, match="stereo"):
         client.create_prediction("dance", audio=_audio(1), **kwargs)
+    with pytest.raises(VideoGenerationError, match="AudioConcat"):
+        client.create_prediction("dance", audio=_audio(5), **kwargs)
+    assert not uploads
+    missing.clear()
     with pytest.raises(VideoGenerationError, match="missing"):
         client.create_prediction("dance", audio=_audio(5), **kwargs)
     assert not uploads
@@ -86,5 +105,9 @@ def test_client_preflights_before_upload(monkeypatch):
     result = client.create_prediction("dance", audio=_audio(5), **kwargs)
     assert result["id"] == "job"
     assert uploads[0][0].endswith(".wav") and b"audio/wav" in uploads[0][1]
+    assert len(uploads) == 2 and uploads[0][1].count(_audio(5)) == 1
     assert graph["2"]["inputs"]["audio"] == uploads[0][0]
     assert graph["1"]["inputs"]["image"] == uploads[1][0]
+    missing.add("AudioConcat")
+    for duration in (10, 15):
+        client.preflight(duration)

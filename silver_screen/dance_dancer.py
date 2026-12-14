@@ -91,7 +91,12 @@ def _graph(prompt, seed, video_size, duration, image, audio, energy):
     # Use the template's street dance and movement amplitude vocabulary.
     style = "一个人正在跳舞，舞蹈种类是街舞"
     amplitude = ("低", "中等", "高", "最大")[min(3, int(energy * 4))]
-    return {
+    # Five seconds alone selects the 30 fps local head even on the global
+    # checkpoint. Repeat only the approved window inside Comfy for 15 fps
+    # planning. Padding must use the same timeline as the global encoder.
+    # num_segments still limits refinement to the original 149 frames.
+    context = ["34", 0] if duration == 5 else ["2", 0]
+    graph = {
         "1": node("LoadImage", image=image),
         "2": node("LoadAudio", audio=audio),
         "3": node("VAELoader", vae_name=_VAE),
@@ -99,7 +104,7 @@ def _graph(prompt, seed, video_size, duration, image, audio, energy):
         "5": node("ImageScale", image=["1", 0], upscale_method="lanczos", crop="center", **dimensions),
         "6": node("CLIPVisionEncode", clip_vision=["4", 0], image=["5", 0], crop="none"),
         "7": node("CLIPLoader", clip_name=_TEXT, type="wan", device="default"),
-        "8": node("WanDancerEncodeAudio", audio=["2", 0], video_frames=FRAMES, audio_inject_scale=1.0),
+        "8": node("WanDancerEncodeAudio", audio=context, video_frames=FRAMES, audio_inject_scale=1.0),
         "9": node("StringConcatenate", string_a=style + " " + prompt, string_b=["8", 1], delimiter=" "),
         "10": node("CLIPTextEncode", clip=["7", 0], text=["9", 0]),
         "11": node("CLIPTextEncode", clip=["7", 0], text=WAN_MOTION_NEGATIVE_PROMPT),
@@ -113,7 +118,7 @@ def _graph(prompt, seed, video_size, duration, image, audio, energy):
         "17": sampler("16", "12", seed),
         "18": node("LatentCutToBatch", samples=["17", 0], dim="t", slice_size=1),
         "19": node("VAEDecode", samples=["18", 0], vae=["3", 0]),
-        "20": node("WanDancerPadKeyframesList", images=["19", 0], audio=["2", 0],
+        "20": node("WanDancerPadKeyframesList", images=["19", 0], audio=context,
                    segment_length=FRAMES, num_segments=_segments(duration)),
         "21": node("ImageFromBatch", image=["20", 0], batch_index=0, length=1),
         "22": node("CLIPVisionEncode", clip_vision=["4", 0], image=["21", 0], crop="none"),
@@ -133,6 +138,9 @@ def _graph(prompt, seed, video_size, duration, image, audio, energy):
                    format="mp4", **{"format.codec": "h264", "format.codec.encoding": "re-encode",
                                     "format.codec.encoding.crf": 16.0}),
     }
+    if duration == 5:
+        graph["34"] = node("AudioConcat", audio1=["2", 0], audio2=["2", 0], direction="after")
+    return graph
 
 
 class DancerClient(DanceClient):
@@ -140,9 +148,12 @@ class DancerClient(DanceClient):
 
     model = "wan/dancer-14b"
 
-    def preflight(self):
-        for kind in ("WanDancerEncodeAudio", "WanDancerVideo", "WanDancerPadKeyframesList",
-                     "LatentCutToBatch", "SkipLayerGuidanceDiTSimple", "RebatchImages"):
+    def preflight(self, duration=5):
+        required = ("WanDancerEncodeAudio", "WanDancerVideo", "WanDancerPadKeyframesList",
+                    "LatentCutToBatch", "SkipLayerGuidanceDiTSimple", "RebatchImages")
+        if duration == 5:
+            required += ("AudioConcat",)
+        for kind in required:
             if kind not in self._json("/object_info/" + kind):
                 raise VideoGenerationError(f"This renderer lacks {kind}.")
         self._check_loaders([
@@ -163,7 +174,7 @@ class DancerClient(DanceClient):
                     raise ValueError
         except (EOFError, TypeError, ValueError, wave.Error) as exc:
             raise VideoGenerationError("Wan-Dancer requires a prepared stereo music window.") from exc
-        self.preflight()
+        self.preflight(duration)
         sound = self._upload_driver(audio, audio=True)
         graph = _graph(prompt, seed, video_size, duration, self._upload_image(image), sound, energy)
         prediction_id = self._json("/prompt", {"prompt": graph}).get("prompt_id")

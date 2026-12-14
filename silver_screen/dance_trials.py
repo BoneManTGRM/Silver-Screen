@@ -85,6 +85,7 @@ def check_freestyle(clip, sheet, duration, anchor):
     if (report["frames"] != frames or abs(report["fps"] - 30) > .001
             or (report["width"], report["height"]) != tuple(sheet["size"])):
         report["issues"].append(dict(code="native_format_mismatch"))
+    studio.check_footwork(report, poses, sheet, end=duration)
     for shot in sheet["shots"]:
         if shot["power"] and shot["end"] <= duration:
             lo = round(shot["start"] * 30)

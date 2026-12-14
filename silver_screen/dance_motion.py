@@ -37,6 +37,7 @@ MOVES = {
 }
 POWER = {"Backspin", "Windmill", "Flare"}
 STANDING = {"Toprock", "Indian step"}
+FOOTWORK = {"Six-step", "Three-step", "CC kick", "Coffee grinder", "Kick-through"}
 # Active time includes the catch into the freeze. Verify activity on footage.
 _TARGET = [
     ("Toprock", 2), ("Six-step", 5), ("Coffee grinder", 6.5),
@@ -262,6 +263,57 @@ class DanceClient(ComfyUIClient):
         if not isinstance(prediction_id, str) or not prediction_id:
             raise VideoGenerationError("ComfyUI did not accept the dance workflow.")
         return {"id": prediction_id, "status": "starting", "model": self.model}
+
+
+def footwork_evidence(points: list[dict], aspect: float) -> dict:
+    """Screen for hand support near shoe level and moving feet in the same frames.
+
+    Assumes a roughly level camera. Measure the ankles relative to the hips
+    so a camera pan or upper-body gesture alone cannot qualify. This is a
+    projected movement check, not recognition of a complete six-step.
+    """
+    import numpy as np
+
+    low = []
+    tracked = 0
+    legs = 0
+    sides = ("left_", "right_")
+    for frame in points:
+        visible = {k: complex(x*aspect, y) for k, (x, y, _, v) in frame.items()
+                   if v >= .5 and math.isfinite(x) and math.isfinite(y)}
+        # The paired comparison needs at least three usable leg directions.
+        # Fail early if even a perfect transfer couldn't reach its minimum.
+        segments = sum(s+a in visible and s+b in visible and abs(visible[s+a]-visible[s+b]) > .015
+                       for s in sides for a, b in (("hip", "knee"), ("knee", "ankle")))
+        legs += int(segments >= 3)
+        if not all(s + part in visible for s in sides for part in ("hip", "ankle", "shoulder")):
+            continue
+        wrists = [visible[s+"wrist"].imag for s in sides if s+"wrist" in visible]
+        if not wrists:
+            continue
+        # Scale by this performer's projected torso, not inferred adult height.
+        scale = sum(abs(visible[s+"shoulder"] - visible[s+"hip"]) for s in sides) / 2
+        if scale < .035:
+            continue
+        tracked += 1
+        pelvis = (visible["left_hip"] + visible["right_hip"]) / 2
+        ankles = [visible[s+"ankle"] for s in sides]
+        floor = max(a.imag for a in ankles)
+        if floor - max(wrists) <= .5*scale and floor - pelvis.imag <= 1.3*scale:
+            low.append((scale, *(a - pelvis for a in ankles)))
+    travel = 0.
+    if len(low) >= 4:
+        # Use the middle 80% of samples to discount isolated tracker jumps.
+        scale, left, right = zip(*low)
+        xy = np.asarray([left, right])
+        spans = [np.diff(np.percentile(axis, [10, 90], axis=1), axis=0)[0]
+                 for axis in (xy.real, xy.imag)]
+        travel = float(np.max(np.hypot(*spans)) / np.median(scale))
+    supported = len(low) >= max(4, math.ceil(.25 * len(points)))
+    coverage = legs / max(1, len(points))
+    return dict(frames=len(points), tracked_frames=tracked, supported_frames=len(low),
+                ankle_travel=round(travel, 3), visible_leg_fraction=coverage,
+                confirmed=supported and travel >= .35 and coverage >= .7)
 
 
 def rotation_evidence(points: list[dict], aspect: float) -> bool:
